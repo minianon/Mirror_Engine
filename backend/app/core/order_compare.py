@@ -798,17 +798,79 @@ async def compare(accounts: list, start: datetime, end: datetime, db=None) -> di
     }
 
 
-async def compare_for_day(db, owner_id: str, day) -> dict:
-    from app.core.fill_compare import owner_accounts
+async def compare_for_group(db, group: dict, start: datetime, end: datetime,
+                            day=None) -> dict:
+    """One MASTER and its own followers, which is the only honest unit here.
+
+    `compare` takes the first master in the list it is handed and treats every
+    non-master in that list as its follower, so handing it exactly one group
+    is all this needs to do — the pairing was never wrong, the list was.
+    """
+    accounts = [group["master"]] + list(group.get("followers") or [])
+    out = await compare(accounts, start, end, db=db)
+    out["owner_id"] = group["master"].get("owner_id")
+    out["master_id"] = group["master"].get("id")
+    if day is not None:
+        out["window"]["date"] = day.isoformat()
+    return out
+
+
+async def compare_for_day(db, owner_id: str, day, master_id=None) -> dict:
+    """An owner's day. With `master_id`, only that desk.
+
+    WITHOUT master_id AND WITH MORE THAN ONE MASTER this used to compare every
+    follower the owner had against whichever master sorted first — 32 false
+    findings for Pratik on 2026-11-30, when Dee's followers were graded
+    against Dhwani's orders. It now reports on the owner's first group and
+    says so, rather than quietly mixing two desks; the daily report iterates
+    the groups itself and never takes this path.
+    """
+    from app.core.fill_compare import owner_accounts, master_groups
     start, end = ist_day_bounds(day)
-    out = await compare(owner_accounts(db, owner_id), start, end, db=db)
-    out["window"]["date"] = day.isoformat()
-    out["owner_id"] = owner_id
+    groups, unassigned = master_groups(owner_accounts(db, owner_id))
+    group = _pick_group(groups, master_id)
+    if group is None:
+        out = await compare([], start, end, db=db)
+        out["window"]["date"] = day.isoformat()
+        out["owner_id"] = owner_id
+        return out
+    out = await compare_for_group(db, group, start, end, day=day)
+    _note_other_desks(out, groups, group, unassigned)
     return out
 
 
-async def compare_for_owner(db, owner_id: str, start: datetime, end: datetime) -> dict:
-    from app.core.fill_compare import owner_accounts
-    out = await compare(owner_accounts(db, owner_id), start, end, db=db)
-    out["owner_id"] = owner_id
+async def compare_for_owner(db, owner_id: str, start: datetime, end: datetime,
+                            master_id=None) -> dict:
+    """As compare_for_day, for an arbitrary window (the dashboard's view)."""
+    from app.core.fill_compare import owner_accounts, master_groups
+    groups, unassigned = master_groups(owner_accounts(db, owner_id))
+    group = _pick_group(groups, master_id)
+    if group is None:
+        out = await compare([], start, end, db=db)
+        out["owner_id"] = owner_id
+        return out
+    out = await compare_for_group(db, group, start, end)
+    _note_other_desks(out, groups, group, unassigned)
     return out
+
+
+def _pick_group(groups: list, master_id):
+    if not groups:
+        return None
+    if master_id:
+        return next((g for g in groups
+                     if str(g["master"].get("id")) == str(master_id)), None)
+    return groups[0]
+
+
+def _note_other_desks(out: dict, groups: list, chosen: dict, unassigned: list) -> None:
+    """Say what is NOT in this report, rather than folding it in silently."""
+    others = [g["master"].get("name") for g in groups if g is not chosen]
+    if others:
+        out.setdefault("warnings", []).append(
+            "This covers %s only. Also on this login: %s — reported separately."
+            % (chosen["master"].get("name"), ", ".join(str(o) for o in others)))
+    if unassigned:
+        out.setdefault("warnings", []).append(
+            "Not graded, because they name no master and this login has more "
+            "than one: %s." % ", ".join(str(a.get("name")) for a in unassigned))

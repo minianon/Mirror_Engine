@@ -1000,6 +1000,49 @@ def summarise(rows: list[dict], groups: list[dict], unmatched: list[dict],
 # Entry points that resolve accounts themselves
 # ---------------------------------------------------------------------------
 
+def master_groups(accounts: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split a flat account list into one group per MASTER.
+
+    Returns (groups, unassigned). Each group is
+    {"master": <account>, "followers": [<account>, ...]}.
+
+    WHY THIS EXISTS. Both reports used to take the owner's FIRST master and
+    treat every follower that owner had as belonging to it:
+
+        master = next((a for a in accounts if a.get("is_master")), None)
+        followers = [a for a in accounts if not a.get("is_master") ...]
+
+    That is correct for one desk and silently wrong for two. Pratik acquired a
+    second master on 2026-11-28 (Dee, with Dee1 and Dee2), and on 2026-11-30
+    his report graded DEE's followers against DHWANI's master orders: 32
+    findings, a 60% headline, and every one of them false. The books were
+    perfect throughout. The copy engine had already been taught this in
+    d77fc0b -- "events act only on own master's followers" -- and the reports
+    were simply never brought along.
+
+    A follower names its master with `master_id`. One that names none belongs
+    to the only master there is, which is what every desk looked like before a
+    second master existed. With two or more masters that guess is exactly the
+    bug above, so those followers come back as `unassigned` for the caller to
+    report rather than being attached to whichever master sorted first.
+    """
+    masters = [a for a in accounts if a.get("is_master")]
+    groups = {str(m["id"]): {"master": m, "followers": []} for m in masters}
+    unassigned: list[dict] = []
+    for a in accounts:
+        if a.get("is_master"):
+            continue
+        mid = str(a.get("master_id") or "")
+        if mid and mid in groups:
+            groups[mid]["followers"].append(a)
+        else:
+            unassigned.append(a)
+    if unassigned and len(masters) == 1:
+        groups[str(masters[0]["id"])]["followers"].extend(unassigned)
+        unassigned = []
+    return list(groups.values()), unassigned
+
+
 def owner_accounts(db, owner_id: str) -> list[dict]:
     """One owner's accounts, credentials included (needed to read the exchange)."""
     try:
@@ -1010,15 +1053,51 @@ def owner_accounts(db, owner_id: str) -> list[dict]:
         return []
 
 
-async def compare_for_owner(db, owner_id: str, start: datetime, end: datetime) -> dict:
-    accounts = owner_accounts(db, owner_id)
+async def compare_for_group(db, group: dict, start: datetime, end: datetime) -> dict:
+    """One MASTER and its own followers. See master_groups for why."""
+    accounts = [group["master"]] + list(group.get("followers") or [])
     out = await compare(accounts, start, end, db=db)
-    out["owner_id"] = owner_id
+    out["owner_id"] = group["master"].get("owner_id")
+    out["master_id"] = group["master"].get("id")
     return out
 
 
-async def compare_for_day(db, owner_id: str, day: date) -> dict:
+async def compare_for_owner(db, owner_id: str, start: datetime, end: datetime,
+                            master_id=None) -> dict:
+    """An owner's fills. With `master_id`, only that desk.
+
+    Same fix as order_compare's: handing `compare` every account an owner has
+    made it grade one desk's followers against another desk's master orders
+    the moment a second master existed. It reports on one group and names the
+    others rather than folding them together.
+    """
+    groups, unassigned = master_groups(owner_accounts(db, owner_id))
+    if not groups:
+        out = await compare([], start, end, db=db)
+        out["owner_id"] = owner_id
+        return out
+    group = (next((g for g in groups
+                   if str(g["master"].get("id")) == str(master_id)), None)
+             if master_id else groups[0])
+    if group is None:
+        out = await compare([], start, end, db=db)
+        out["owner_id"] = owner_id
+        return out
+    out = await compare_for_group(db, group, start, end)
+    others = [g["master"].get("name") for g in groups if g is not group]
+    if others:
+        out.setdefault("warnings", []).append(
+            "This covers %s only. Also on this login: %s — reported separately."
+            % (group["master"].get("name"), ", ".join(str(o) for o in others)))
+    if unassigned:
+        out.setdefault("warnings", []).append(
+            "Not graded, because they name no master and this login has more "
+            "than one: %s." % ", ".join(str(a.get("name")) for a in unassigned))
+    return out
+
+
+async def compare_for_day(db, owner_id: str, day: date, master_id=None) -> dict:
     start, end = ist_day_bounds(day)
-    out = await compare_for_owner(db, owner_id, start, end)
+    out = await compare_for_owner(db, owner_id, start, end, master_id=master_id)
     out["window"]["date"] = day.isoformat()
     return out

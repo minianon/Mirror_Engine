@@ -442,21 +442,49 @@ def render_html(cmp: dict, *, label: str = "") -> str:
 # Scheduled send
 # ---------------------------------------------------------------------------
 
-def _owners_with_masters(db) -> list:
-    """Owners that actually have a master, with their email for labelling."""
+def _report_groups(db) -> list:
+    """One entry per MASTER — the unit a match report is actually about.
+
+    This used to be one entry per OWNER, which was the same thing right up
+    until somebody ran two desks from one login. Pratik did from 2026-11-28,
+    and on 11-30 his report graded Dee's followers against Dhwani's master
+    orders: 32 findings, a 60% headline, every one false, while the books
+    matched perfectly all day. One report per desk instead.
+
+    The label carries the master's name, and the email too when more than one
+    login is being reported, so two desks on one login are told apart.
+    """
     try:
-        accounts = (db.table("accounts").select("owner_id, is_master").execute().data) or []
+        accounts = (db.table("accounts").select("*").execute().data) or []
     except Exception as e:
         logger.error(f"daily_report: could not list accounts: {e}")
         return []
-    owners = sorted({a["owner_id"] for a in accounts if a.get("is_master") and a.get("owner_id")})
     emails = {}
     try:
         profiles = (db.table("profiles").select("id, email").execute().data) or []
         emails = {p["id"]: p.get("email") for p in profiles}
     except Exception as e:
         logger.warning(f"daily_report: could not resolve owner emails: {e}")
-    return [{"owner_id": o, "email": emails.get(o) or o} for o in owners]
+
+    out = []
+    owners = sorted({a.get("owner_id") for a in accounts
+                     if a.get("is_master") and a.get("owner_id")})
+    for owner_id in owners:
+        mine = [a for a in accounts if a.get("owner_id") == owner_id]
+        groups, unassigned = fc.master_groups(mine)
+        for g in groups:
+            out.append({
+                "owner_id": owner_id,
+                "email": emails.get(owner_id) or owner_id,
+                "group": g,
+                "unassigned": unassigned,
+                "master_name": g["master"].get("name"),
+            })
+    multi_owner = len(owners) > 1
+    for entry in out:
+        name = entry["master_name"]
+        entry["label"] = f"{name} · {entry['email']}" if multi_owner else str(name)
+    return out
 
 
 async def send_daily_report(db, day: date, redis=None, force: bool = False) -> dict:
@@ -475,22 +503,32 @@ async def send_daily_report(db, day: date, redis=None, force: bool = False) -> d
         except Exception as e:
             logger.warning(f"daily_report: marker read failed, sending anyway: {e}")
 
-    owners = _owners_with_masters(db)
-    if not owners:
+    groups = _report_groups(db)
+    if not groups:
         return {"sent": False, "reason": "no owner has a master account", "day": day.isoformat()}
 
+    # ONE MESSAGE PER DESK, not per login. Two masters on one login used to
+    # share a report, and sharing it meant grading one desk's followers
+    # against the other's master orders.
     sent, failures = 0, []
-    for o in owners:
+    start, end = oc.ist_day_bounds(day)
+    for g in groups:
+        who = g["label"]
         try:
-            cmp = await oc.compare_for_day(db, o["owner_id"], day)
-            text = render_telegram(cmp, label=o["email"] if len(owners) > 1 else "")
+            cmp = await oc.compare_for_group(db, g["group"], start, end, day=day)
+            if g["unassigned"]:
+                cmp.setdefault("warnings", []).append(
+                    "Not graded, because they name no master and this login has "
+                    "more than one: %s."
+                    % ", ".join(str(a.get("name")) for a in g["unassigned"]))
+            text = render_telegram(cmp, label=who)
             if await tg.send_message(text):
                 sent += 1
             else:
-                failures.append(f"{o['email']}: telegram send failed or disabled")
+                failures.append(f"{who}: telegram send failed or disabled")
         except Exception as e:
-            logger.error(f"daily_report: failed for owner {o['owner_id']}: {e}", exc_info=True)
-            failures.append(f"{o['email']}: {e}")
+            logger.error(f"daily_report: failed for {who}: {e}", exc_info=True)
+            failures.append(f"{who}: {e}")
 
     if sent and redis is not None:
         try:
