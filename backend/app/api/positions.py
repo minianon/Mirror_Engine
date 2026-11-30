@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timezone, timedelta, date
 from typing import List, Dict
 from fastapi import APIRouter, HTTPException, Depends
@@ -165,8 +166,36 @@ def _format_live_position(account_id: str, account_name: str, pos: dict) -> dict
     }
 
 
-async def _fetch_account_positions(acc: dict) -> List[dict]:
-    """Fetch live positions for a single account directly from Delta Exchange."""
+# ONE LIVE READ PER ACCOUNT PER TICK, SHARED BY EVERY VIEWER.
+#
+# /api/positions reads the exchange for EVERY account on EVERY request, and the
+# dashboard polls it about once a second. On 2026-11-30 that was 72,782 requests
+# in twenty hours, fanning out to 677,940 calls to /v2/positions/margined —
+# 9.4 per second, and 47% of all outbound traffic the backend made. Each one
+# also built a fresh HTTPS client and tore it down, so most of those were TLS
+# handshakes.
+#
+# None of it is work the desk asked for: every open tab, and every viewer,
+# multiplies it. What it cost is the copy engine, which shares this event loop.
+# During those bursts the exchange's own websocket events were arriving 1-2s
+# stale ("[WSLAG] orders event 2.06s stale at processing") and order mirrors
+# that normally start in 0.03s were starting 10-12s late.
+#
+# So: a short shared cache, plus single-flight so simultaneous pollers join one
+# read instead of starting their own. Two seconds is below the 4s background
+# position poller, so the view is no less current than the data behind it.
+#
+# Deliberately scoped to the VIEW. The copy engine has its own clients and its
+# own freshness rules (_live_signed_fresh, _master_position_signed(fresh=True)),
+# and the background sync uses _sync_accounts — none of them come through here,
+# so nothing that decides a trade can be served a cached position.
+_POS_TTL = 2.0
+_pos_cache: dict = {}        # account_id -> (positions, fetched_at)
+_pos_inflight: dict = {}     # account_id -> asyncio.Task
+
+
+async def _read_account_positions(acc: dict) -> List[dict]:
+    """The actual exchange read. One of these runs at a time per account."""
     client = client_for(acc)
     try:
         live = await client.get_positions()
@@ -175,12 +204,36 @@ async def _fetch_account_positions(acc: dict) -> List[dict]:
             formatted = _format_live_position(acc["id"], acc["name"], pos)
             if formatted:
                 out.append(formatted)
+        _pos_cache[str(acc["id"])] = (out, time.time())
         return out
     except Exception as e:
         logger.warning(f"Failed to fetch live positions for {acc['name']}: {e}")
+        # [] on failure, as before. Serving a stale book here would show a
+        # position that may already be closed, and this view is what someone
+        # looks at to decide whether to intervene by hand.
         return []
     finally:
         await client.close()
+
+
+async def _fetch_account_positions(acc: dict) -> List[dict]:
+    """Live positions for one account, at most one exchange read per _POS_TTL."""
+    aid = str(acc.get("id"))
+    hit = _pos_cache.get(aid)
+    if hit and (time.time() - hit[1]) < _POS_TTL:
+        return hit[0]
+    task = _pos_inflight.get(aid)
+    if task is None or task.done():
+        task = asyncio.create_task(_read_account_positions(acc))
+        _pos_inflight[aid] = task
+    try:
+        # shield: a viewer who navigates away mid-request must not cancel the
+        # read that the other viewers waiting on it are about to receive.
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return []
 
 
 @router.get("", response_model=List[PositionResponse])
