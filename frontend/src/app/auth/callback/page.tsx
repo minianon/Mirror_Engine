@@ -45,7 +45,7 @@ export default function AuthCallback() {
       try { me = await api.auth.me(); } catch { /* ignore */ }
       if (me) setSession(token, { id: me.id, email: me.email, role: me.role }, refreshToken || undefined);
       else setSession(token, undefined, refreshToken || undefined);
-      setTimeout(() => router.replace(me?.role === 'admin' ? '/admin' : '/positions'), 450);
+      setTimeout(() => router.replace('/positions'), 450);
     };
 
     const { data: sub } = supabase.auth.onAuthStateChange((_e: any, session: any) => {

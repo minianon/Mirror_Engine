@@ -24,7 +24,7 @@ export function GoogleButton() {
       try { me = await api.auth.me(); } catch { /* ignore */ }
       if (me) setSession(token, { id: me.id, email: me.email, role: me.role }, refreshToken);
       setBusy(false);
-      router.replace(me?.role === 'admin' ? '/admin' : '/positions');
+      router.replace('/positions');
     };
     window.addEventListener('message', handler);
     return () => window.removeEventListener('message', handler);

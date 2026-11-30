@@ -25,7 +25,12 @@ async function finishLogin(router: any, setSession: any, token: string, refreshT
   let me: any = null;
   try { me = await api.auth.me(); } catch { /* ignore */ }
   if (me) setSession(token, { id: me.id, email: me.email, role: me.role }, refreshToken);
-  router.replace(me?.role === 'admin' ? '/admin' : '/positions');
+  // Admins land on /positions like everyone else. /admin is the OLD admin
+    // positions page, kept reachable but retired as a default when the admin
+    // nav was folded into the trader's one (see Sidebar.tsx) — that change
+    // missed the login redirects, so signing in as an admin still dropped you
+    // on the old UI until you clicked Positions yourself.
+    router.replace('/positions');
 }
 
 function LoginForm({ setSession, router, active }: any) {
