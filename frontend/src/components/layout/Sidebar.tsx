@@ -2,7 +2,7 @@
 import React from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { LayoutDashboard, Users, Activity, FileText, Bell, Zap, ChevronLeft, ChevronRight, Shield, LayoutGrid, GitCompareArrows, BookOpen } from 'lucide-react';
+import { LayoutDashboard, Users, Activity, Bell, Zap, ChevronLeft, ChevronRight, Shield, LayoutGrid, BookOpen } from 'lucide-react';
 // (Activity reused for admin Positions)
 import { useAuth } from '@/context/AuthContext';
 export function Sidebar() {
@@ -12,11 +12,27 @@ export function Sidebar() {
 
   const isAdmin = user?.role === 'admin';
 
+  // Trades Log and Comparison are NOT here, and the pages still exist.
+  //
+  // Measured over twenty hours on 2026-11-30: Positions 84,488 visits,
+  // Accounts 83,228, Alert Feed 134 — and Trades Log 6, Comparison 1. The
+  // Comparison page is the live version of the daily order-match report, and
+  // that report is pushed to Telegram at 23:45 every day, so the page lost its
+  // job rather than never having had one. Trades Log is the archive, and the
+  // archive is read from the database when something actually needs chasing.
+  //
+  // Alert Feed stays on 134 visits, which is not much, because it is the ONLY
+  // place the SILENT alerts appear: position_mismatch is deliberately never
+  // sent to Telegram, so dropping this link makes a whole class of alert
+  // invisible rather than merely unvisited. It also just became more
+  // trustworthy — until 2026-11-30 get_peak crashed on every call and filled
+  // this feed with false "follower under-exposed" records.
+  //
+  // Both routes still work if you navigate to them, same as the admin pages
+  // below; this is a nav decision, not a deletion.
   const traderLinks = [
     { href: '/positions', label: 'Positions', icon: Activity },
     { href: '/accounts', label: 'Accounts', icon: Users },
-    { href: '/trades', label: 'Trades Log', icon: FileText },
-    { href: '/comparison', label: 'Comparison', icon: GitCompareArrows },
     { href: '/alerts', label: 'Alert Feed', icon: Bell },
     { href: '/guide', label: "Trader's Guide", icon: BookOpen },
   ];

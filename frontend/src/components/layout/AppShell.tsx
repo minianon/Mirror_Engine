@@ -4,7 +4,6 @@ import { usePathname, useRouter } from 'next/navigation';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { MobileNav } from '@/components/layout/MobileNav';
 import { TopBar } from '@/components/layout/TopBar';
-import { LogsConsole } from '@/components/layout/LogsConsole';
 import { useAuth } from '@/context/AuthContext';
 
 const PUBLIC_ROUTES = ['/', '/login', '/signup', '/auth/callback'];
@@ -50,7 +49,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <div className="flex-1 flex flex-col overflow-hidden min-w-0">
         <TopBar />
         <main className="flex-1 overflow-auto p-4 sm:p-6 pb-24 lg:pb-6 bg-bg-primary">{children}</main>
-        <div className="hidden lg:block"><LogsConsole /></div>
+        {/* The Live Logger console sat here on every desktop page. It was a
+            debug panel: a websocket feed of events, none of which needs acting
+            on in the moment, and everything that does already reaches Telegram.
+            It cost vertical space on every page to show it.
+
+            The websocket itself is untouched — TopBar's connection dot and the
+            positions, trades and alerts pages all read the same hook, so live
+            updates carry on exactly as before. LogsConsole.tsx is still in the
+            tree if it ever needs putting back. */}
       </div>
       <MobileNav />
     </div>

@@ -2,15 +2,16 @@
 import React from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { Users, Activity, FileText, Bell, GitCompareArrows, BookOpen } from 'lucide-react';
+import { Users, Activity, Bell, BookOpen } from 'lucide-react';
 
 export function MobileNav() {
   const pathname = usePathname();
+  // Trades and Match dropped with their sidebar entries — see Sidebar.tsx for
+  // the visit counts behind it. Four tabs also gives each one real width on a
+  // phone instead of six squeezed across 360px.
   const traderLinks = [
     { href: '/positions', label: 'Positions', icon: Activity },
     { href: '/accounts', label: 'Accounts', icon: Users },
-    { href: '/trades', label: 'Trades', icon: FileText },
-    { href: '/comparison', label: 'Match', icon: GitCompareArrows },
     { href: '/alerts', label: 'Alerts', icon: Bell },
     { href: '/guide', label: 'Guide', icon: BookOpen },
   ];
