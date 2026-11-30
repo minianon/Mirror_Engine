@@ -372,12 +372,25 @@ async def bump_peak(redis, scope_id, symbol, size) -> float:
         return cur
 
 
-async def get_peak(redis, owner_id, symbol) -> float:
+async def get_peak(redis, scope_id, symbol) -> float:
     """Read the master's high-water size on `symbol` WITHOUT recording anything.
 
     bump_peak is the writer and refreshes the TTL; anything that only needs to ask
     "is the master below its peak here, i.e. net-reduced on this leg?" must not
     move the mark by asking. Returns 0.0 when unknown.
+
+    `scope_id` is the MASTER's account id, matching bump_peak and _peak_key.
+    THE PARAMETER WAS NAMED owner_id WHILE THE BODY READ scope_id, so every
+    call raised NameError, was swallowed by the except below, and returned 0.0.
+    The function had never once worked: its only caller uses it to suppress
+    "follower under-exposed" warnings on a leg the master is deliberately
+    unwinding, so that suppression never fired and the monitor has been
+    recording mismatches for the engine's own correct decisions. (The alert
+    type is silent, so none of it reached Telegram — it is database and in-app
+    noise.) Found 2026-11-30 while tracing an unrelated race; the rename went
+    in with 8c2f0f1's switch from owner to master scope and nothing caught it,
+    because a function that only ever returns 0.0 looks exactly like a master
+    with no recorded peak.
     """
     if not redis or not symbol:
         return 0.0

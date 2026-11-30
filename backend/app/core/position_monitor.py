@@ -325,7 +325,11 @@ class PositionMonitor:
             # OVER-exposure is still alerted: holding more than intended is a real
             # risk whatever the master is doing.
             if follower_qty < expected_qty and diff > mismatch_limit:
-                peak = await ledger.get_peak(self.redis, follower_account.get("owner_id"), symbol)
+                # The MASTER's account id — the peak is keyed on whose position
+                # it is, and bump_peak writes it under that. Passing the
+                # follower's owner_id looked up a key nobody ever writes, so
+                # even with get_peak's NameError fixed this would have read 0.
+                peak = await ledger.get_peak(self.redis, master_id, symbol)
                 if peak and abs(master_qty) < peak:
                     logger.info(
                         f"{account_name} under-exposed on {symbol} ({follower_qty} vs "
