@@ -362,11 +362,26 @@ async def test_an_opening_order_must_not_read_as_a_close():
     # A genuinely flat master after a fill still routes as a close.
     check("still flat after a fresh read -> a close",
           bool(CopyEngine._infer_reduce_only("sell", 0, master_order_filled=True)), True)
-    # And the routing must ASK fresh before trusting a zero.
+    # And the routing must ASK AGAIN before trusting a zero.
+    #
+    # This used to look for a literal `fresh=True` beside `if msigned == 0:`.
+    # One fresh read turned out not to be enough — on 2026-11-30 Delta's
+    # position endpoint was still 70ms behind the fill, so the fresh read
+    # agreed with the stale one and a 3300-lot ENTRY was routed down the close
+    # path anyway. The zero is now resolved by _master_flat_or_lagging, which
+    # reads fresh AND keeps asking for up to half a second; the guarantee this
+    # check is defending is stronger than it was, not weaker. See
+    # tests/test_flat_read_race.py.
     import inspect
     src = inspect.getsource(CopyEngine._mirror_place)
-    check("routing re-reads the position fresh on a zero",
-          "fresh=True" in src.split("if msigned == 0:")[1][:220], True)
+    after_zero = src.split("if msigned == 0:")[1][:220]
+    check("routing re-resolves a zero rather than trusting it",
+          "_master_flat_or_lagging" in after_zero, True)
+    helper = inspect.getsource(CopyEngine._master_flat_or_lagging)
+    check("and that reader asks the exchange fresh",
+          "fresh=True" in helper, True)
+    check("more than once",
+          helper.count("_master_position_signed(") >= 2, True)
 
 
 async def main():

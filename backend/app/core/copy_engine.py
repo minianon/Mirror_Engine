@@ -20,6 +20,24 @@ from app.services import telegram_client as tg
 logger = logging.getLogger(__name__)
 
 
+def _nothing_to_protect(exc, body: str = "") -> bool:
+    """Did Delta refuse a bracket because the leg is already FLAT?
+
+    `no_open_position` is not a failure. It means the position went away
+    between the engine deciding it needed cover and the bracket reaching the
+    exchange — most often because the master closed the leg by hand, which the
+    engine then mirrors a second or two later anyway.
+
+    2026-11-30 produced three of these, for Dee1, Dee2 and JD algo3, each one
+    to two seconds before "Master exited ... MANUALLY — closing their legs
+    now". All three were logged at ERROR, and the sync_protection path also
+    Telegrams a "Mirror Failed" for them: an alert about a stop that was not
+    placed on a position that no longer exists. Alerts that turn out to be
+    nothing are how a channel stops being read.
+    """
+    return "no_open_position" in (body or "") or "no_open_position" in str(exc)
+
+
 def _short_reason(exc, body: str = "") -> str:
     """Turn a Delta error into a short human reason for a notification."""
     import json as _json
@@ -1955,6 +1973,57 @@ class CopyEngine:
             logger.error(f"Master signed position fetch failed for {symbol}: {e}")
             return None
 
+    # How long to keep asking when the master reads FLAT straight after one of
+    # his own orders filled. Three attempts, 250ms apart, so at most 500ms is
+    # added — and only on the branch below, which fired 6 times in 3077 mirror
+    # events (0.2%) on 2026-11-30.
+    _FLAT_RECHECK_ATTEMPTS = 3
+    _FLAT_RECHECK_PAUSE = 0.25
+
+    async def _master_flat_or_lagging(self, master_row: dict, symbol: str):
+        """The master's signed position, asked AGAIN while it reads flat.
+
+        A flat read right after one of the master's orders filled is the single
+        input that decides whether that order OPENED a position or CLOSED one,
+        and it is exactly when the read is least trustworthy: Delta reports the
+        fill before its position endpoint catches up.
+
+        2026-11-30 00:31:56, P-BTC-58000-301126 — the master opened a 3300
+        short:
+
+            .613  position reads 0 -> "master is now FLAT, this order closed
+                  the position"
+            .683  the position event arrives:  size = -3300
+            .959  "follower holds +0 — not reducible by a sell, skipping"
+
+        Seventy milliseconds. JD algo3 took none of a 3300-lot position and
+        only got it because confirm-copy swept five seconds later.
+
+        One fresh read was already the defence here, and it is not enough,
+        because the lag is at the exchange rather than in our cache. So ask
+        again, briefly. Both ways of being wrong are expensive — an entry read
+        as a close copies nothing, a close read as an entry leaves the follower
+        holding what the master has left — which is why this buys better
+        evidence instead of changing the default.
+
+        Returns the same shapes _master_position_signed does: a signed size, 0
+        for genuinely flat, None for unreadable. Only an exact 0 is retried.
+        """
+        signed = await self._master_position_signed(master_row, symbol, fresh=True)
+        if signed != 0:
+            return signed
+        for _ in range(max(0, self._FLAT_RECHECK_ATTEMPTS - 1)):
+            await asyncio.sleep(self._FLAT_RECHECK_PAUSE)
+            signed = await self._master_position_signed(master_row, symbol, fresh=True)
+            if signed != 0:
+                logger.info(
+                    f"{symbol}: master read FLAT but holds {signed:+.0f} on a re-check "
+                    f"— the position endpoint was behind the fill. Treating this order "
+                    f"as an ENTRY, not a close."
+                )
+                return signed
+        return signed
+
     async def _master_recent_fill_ts(self, master_row: dict) -> dict:
         """Map {symbol: epoch seconds of the master's MOST RECENT fill}. Used to
         gate reconcile-recovery opens on freshness: after downtime the master
@@ -3518,14 +3587,23 @@ class CopyEngine:
                             fol.get("name"), sym, "protection"))
                     except Exception as e:
                         body = getattr(getattr(e, "response", None), "text", "")
-                        logger.error(
-                            f"sync_protection: FAILED to place {stype} on {sym} for "
-                            f"{fol.get('name')}: {e} {body}"
-                        )
-                        asyncio.create_task(tg.notify_fail(
-                            fol.get("name"), sym, stype, None, _short_reason(e, body),
-                            key=f"prot:{fol.get('id')}:{sym}:{stype}", window=tg.ONCE_WINDOW,
-                        ))
+                        if _nothing_to_protect(e, body):
+                            # The leg went flat between this sweep deciding it
+                            # needed cover and the bracket landing. No stop is
+                            # missing, because no position is there to carry one.
+                            logger.info(
+                                f"sync_protection: {fol.get('name')} is already flat on "
+                                f"{sym} — no {stype} to place"
+                            )
+                        else:
+                            logger.error(
+                                f"sync_protection: FAILED to place {stype} on {sym} for "
+                                f"{fol.get('name')}: {e} {body}"
+                            )
+                            asyncio.create_task(tg.notify_fail(
+                                fol.get("name"), sym, stype, None, _short_reason(e, body),
+                                key=f"prot:{fol.get('id')}:{sym}:{stype}", window=tg.ONCE_WINDOW,
+                            ))
             except Exception as e:
                 logger.warning(f"sync_protection: error for {fol.get('name')}: {e}")
         # Remember this sweep's candidates so the next sweep can confirm them.
@@ -3674,12 +3752,14 @@ class CopyEngine:
             # marker) made it fire more often and so made that worse: 0 recovered
             # legs in the 10h before, 7 in the 31h after.
             #
-            # So resolve the zero before acting on it. One fresh read, only in the
-            # ambiguous branch; if the master is STILL flat he genuinely is, and if
-            # he is not, the side test above answers correctly with real data.
+            # So resolve the zero before acting on it, in the ambiguous branch
+            # only. ONE fresh read was not enough: on 2026-11-30 Delta's position
+            # endpoint was still 70ms behind the fill, so the fresh read agreed
+            # with the stale one and a 3300-lot ENTRY was routed down the close
+            # path. _master_flat_or_lagging keeps asking for up to half a second
+            # before accepting flat as the truth.
             if msigned == 0:
-                msigned = await self._master_position_signed(
-                    master_row, symbol, fresh=True)
+                msigned = await self._master_flat_or_lagging(master_row, symbol)
             # in_fresh_book=False: we have no fresh resting-book read here, so the
             # ambiguous case falls through to a single get_order on this one id.
             # Gated on msigned == 0 (never None) so the normal path — master still
@@ -4213,7 +4293,13 @@ class CopyEngine:
                         logger.info(f"Mirrored bracket {master_order_id} ({stop_order_type}, trigger={trigger_method}) -> {follower['name']}")
                     except Exception as e:
                         body = getattr(getattr(e, "response", None), "text", "")
-                        logger.error(f"Failed to (re)place bracket to {follower['name']}: {e} {body}")
+                        if _nothing_to_protect(e, body):
+                            logger.info(
+                                f"Bracket {master_order_id} for {follower['name']} on "
+                                f"{symbol}: the leg is already flat — nothing to protect"
+                            )
+                        else:
+                            logger.error(f"Failed to (re)place bracket to {follower['name']}: {e} {body}")
                 continue
 
             # CLOSE via limit (reduce-only): REST a matching reduce-only limit on
