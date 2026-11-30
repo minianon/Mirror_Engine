@@ -52,6 +52,19 @@ PRATIK = "48cb7aae-master"
 SYM = "C-BTC-65000-201126"
 
 
+# The reconcile pass is THREE functions since 2026-11-27: the per-follower
+# driver plus the two correction loops it calls. This check asks whether the
+# PASS still has a property, not whether some text sits in one function, so
+# it reads all three.
+_RECONCILE_PARTS = ("_reconcile_positions",
+                    "_reconcile_follower_holdings",
+                    "_reconcile_master_holdings")
+
+
+def _reconcile_pass_source(cls) -> str:
+    return chr(10).join(inspect.getsource(getattr(cls, n)) for n in _RECONCILE_PARTS)
+
+
 def check(name, got, want):
     ok = got == want
     print("  " + ("PASS" if ok else "FAIL") + "  " + name
@@ -233,7 +246,7 @@ def test_a_fresh_leg_is_never_refused():
 
 def test_all_four_corrections_take_the_lock():
     print("\n8. every correction that places an order holds its leg")
-    src = inspect.getsource(CopyEngine._reconcile_positions)
+    src = _reconcile_pass_source(CopyEngine)
     for what in ("trim", "close", "topup", "open"):
         check(f"{what} locks", f'leg_locks.hold(_mkey, sym, "{what}")' in src, True)
     check("and stands down when it cannot get it",
@@ -244,7 +257,7 @@ def test_the_sweep_holds_nothing_between_legs():
     """If a pass took one lock for its whole body, the mirror would wait on a
     sweep of every symbol rather than the one it cares about."""
     print("\n9. narrow, not pass-wide")
-    src = inspect.getsource(CopyEngine._reconcile_positions)
+    src = _reconcile_pass_source(CopyEngine)
     first_loop = src.index("for sym, fsz in list(fpos.items()):")
     first_hold = src.index("leg_locks.hold(")
     check("the lock is taken inside the loop, not around it",

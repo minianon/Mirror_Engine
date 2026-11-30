@@ -31,6 +31,7 @@ These tests drive the real confirmation logic — the same dict reads and writes
 the engine performs — with one master and with two, and prove the second
 master's pass can no longer erase the first's memory.
 """
+import inspect
 import os
 import sys
 
@@ -48,6 +49,19 @@ FAILURES = []
 M_JIGAR = "867a7192-master"     # JD algo4
 M_PRATIK = "48cb7aae-master"    # Dhwani
 TRIM = ("follower-algo3", "P-BTC-61600-191126", 2750)
+
+
+# The reconcile pass is THREE functions since 2026-11-27: the per-follower
+# driver plus the two correction loops it calls. This check asks whether the
+# PASS still has a property, not whether some text sits in one function, so
+# it reads all three.
+_RECONCILE_PARTS = ("_reconcile_positions",
+                    "_reconcile_follower_holdings",
+                    "_reconcile_master_holdings")
+
+
+def _reconcile_pass_source(cls) -> str:
+    return chr(10).join(inspect.getsource(getattr(cls, n)) for n in _RECONCILE_PARTS)
 
 
 def check(name, got, want):
@@ -120,7 +134,7 @@ def test_the_engine_really_keys_this_per_master():
     for attr in ("_recon_open_prev", "_recon_close_prev",
                  "_recon_trim_prev", "_recon_topup_prev"):
         check(f"{attr} is a dict", f"self.{attr}: dict = {{}}" in src, True)
-    body = inspect.getsource(ce.CopyEngine._reconcile_positions)
+    body = _reconcile_pass_source(ce.CopyEngine)
     check("writes only this master's bucket",
           "self._recon_trim_prev[_mkey] = current_trim" in body, True)
     check("reads only this master's bucket",

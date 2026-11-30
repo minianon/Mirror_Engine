@@ -48,6 +48,19 @@ FAILURES = []
 act = CopyEngine._still_worth_acting
 
 
+# The reconcile pass is THREE functions since 2026-11-27: the per-follower
+# driver plus the two correction loops it calls. This check asks whether the
+# PASS still has a property, not whether some text sits in one function, so
+# it reads all three.
+_RECONCILE_PARTS = ("_reconcile_positions",
+                    "_reconcile_follower_holdings",
+                    "_reconcile_master_holdings")
+
+
+def _reconcile_pass_source(cls) -> str:
+    return chr(10).join(inspect.getsource(getattr(cls, n)) for n in _RECONCILE_PARTS)
+
+
 def check(name, got, want):
     ok = got == want
     print("  " + ("PASS" if ok else "FAIL") + "  " + name
@@ -157,7 +170,7 @@ def test_it_never_returns_a_negative():
 
 def test_all_three_corrections_take_the_last_look():
     print("\n13. trim, close and top-up all re-read before acting")
-    src = inspect.getsource(CopyEngine._reconcile_positions)
+    src = _reconcile_pass_source(CopyEngine)
     # Four since 2026-11-24: OPEN gained a last look (it could double a leg a
     # live copy had just opened). It sizes inline, not via _still_worth_acting.
     check("four fresh reads (open re-reads too)", src.count("self._live_signed_fresh(client, sym)"), 4)

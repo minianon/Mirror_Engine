@@ -71,6 +71,19 @@ SHORT_LEG = "C-BTC-65000-201126"
 LONG_LEG = "C-BTC-64000-201126"
 
 
+# The reconcile pass is THREE functions since 2026-11-27: the per-follower
+# driver plus the two correction loops it calls. This check asks whether the
+# PASS still has a property, not whether some text sits in one function, so
+# it reads all three.
+_RECONCILE_PARTS = ("_reconcile_positions",
+                    "_reconcile_follower_holdings",
+                    "_reconcile_master_holdings")
+
+
+def _reconcile_pass_source(cls) -> str:
+    return chr(10).join(inspect.getsource(getattr(cls, n)) for n in _RECONCILE_PARTS)
+
+
 def check(name, got, want):
     ok = got == want
     print("  " + ("PASS" if ok else "FAIL") + "  " + name
@@ -193,7 +206,7 @@ def test_a_different_leg_still_gets_its_own_message():
 
 def test_the_engine_records_the_hold():
     print("\n6. the engine tracks a deferred trim as its own kind")
-    src = inspect.getsource(CopyEngine._reconcile_positions)
+    src = _reconcile_pass_source(CopyEngine)
     check("a per-pass set exists", "current_hold: set = set()" in src, True)
     check("the deferral records into it",
           "current_hold.add((fid, sym))" in src, True)
@@ -206,7 +219,7 @@ def test_the_hold_is_not_also_a_trim_candidate():
     confirms against, and a confirmed trim is a trim. The whole point is that
     this leg is NOT cut."""
     print("\n7. recording it must not cause it to be acted on")
-    src = inspect.getsource(CopyEngine._reconcile_positions)
+    src = _reconcile_pass_source(CopyEngine)
     hold_at = src.index("current_hold.add((fid, sym))")
     trim_at = src.index("current_trim.add(tkey)")
     check("the hold branch is before the trim branch", hold_at < trim_at, True)
@@ -225,7 +238,7 @@ def test_it_runs_through_the_same_threshold():
     mid-flight does not trigger it.
     """
     print("\n8. quiet on the first sighting, spoken on the second")
-    src = inspect.getsource(CopyEngine._reconcile_positions)
+    src = _reconcile_pass_source(CopyEngine)
     check("the hold joins the escalation sweep",
           '("hold", current_hold)' in src, True)
     check("nothing speaks on the first sighting",
@@ -242,7 +255,7 @@ def test_it_runs_through_the_same_threshold():
 
 def test_the_escalation_picks_the_right_notifier():
     print("\n9. and the right wording comes out of it")
-    src = inspect.getsource(CopyEngine._reconcile_positions)
+    src = _reconcile_pass_source(CopyEngine)
     check("hold -> notify_holding", 'if _kind == "hold":' in src, True)
     check("holding notifier is called", "tg.notify_holding(" in src, True)
     check("everything else still -> notify_stuck", "tg.notify_stuck(" in src, True)
@@ -252,7 +265,7 @@ def test_the_trim_decision_itself_is_untouched():
     """Nothing about WHAT gets trimmed changes. If this fails, the alert
     change has quietly altered the desk's rule."""
     print("\n10. the rule is unchanged")
-    src = inspect.getsource(CopyEngine._reconcile_positions)
+    src = _reconcile_pass_source(CopyEngine)
     check("still defers while the master is working an order",
           "working = await self._master_working_reducer(master_row, sym, msz)" in src,
           True)

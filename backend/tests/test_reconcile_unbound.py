@@ -58,58 +58,58 @@ FAILURES = []
 # yourself the path cannot be reached, and say why in the commit.
 BASELINE = {
     # Each is bound in one branch and read in another that only runs when
-    # the first did -- `_prev_v` under `if _resized`, `foid`/`leg`/`sl`
-    # inside the bracket self-heal, `follower_order_id` and `resp_obj`
-    # after a successful place. Correlated, so unreachable in practice,
-    # and not provable. Audited 2026-11-20.
+    # the first did -- `_prev_v` under `if _resized`, `foid` inside the bracket
+    # self-heal, `follower_order_id` and `resp_obj` after a successful place.
+    # Correlated, so unreachable in practice, and not provable. Audited
+    # 2026-11-20.
     "_mirror_place": {
         # "leg" and "sl" left on 2026-11-24 when the stop placement became one
-        # awaited call (_follower_trigger) — no longer possibly unbound.
+        # awaited call (_follower_trigger) -- no longer possibly unbound.
         "_prev_v", "foid", "follower_order_id", "held", "leg_key",
         "resp_obj", "result", "why_zero",
     },
-    # The escalation sweep's loop variables, plus two `except ... as`
-    # names that Python deletes at the end of their handler. Same
-    # pattern: correlated conditions, audited 2026-11-20.
-    "_reconcile_positions": {
-        "reason",
-        "_age", "_e", "_held", "_kind", "_leg_err", "_live",
-        "_msz", "_name", "_nm", "_now", "_qty", "_sk",
-        "_target", "key", "why",
-        # 2026-11-24: assigned before its `async with` and used after it — CPython
-        # 3.12 only flow-tracks a function's first 64 locals, and this one has
-        # more, so it is flagged though it is always bound. Not a real risk.
-        "open_qty",
-        # 2026-11-26, the alert path's last look. Same 64-local cause, and every
-        # read is dominated by an unconditional assignment in the same block:
-        #   _fol_by_id  built before the escalate loop opens
-        #   _fid        the inner `for _fid, _sym in _cands:` target
-        #   _fol        assigned on the line directly above its only read
-        # `_fid` was unflagged until the new `_fol_by_id.get(_fid)` read pushed
-        # the function past the tracking limit for it; nothing about its binding
-        # changed. Audited 2026-11-26.
-        "_fid", "_fol", "_fol_by_id",
-        # 2026-11-27, same 64-local cause again. Adding ONE local to this
-        # function (`_seen_oids`, deduping the open+pending order listing)
-        # pushed these two past the tracking limit. Nothing about their
-        # binding changed, and both are straight-line:
-        #   hoff    assigned on the line directly above its only reads
-        #   missed  assigned unconditionally before the try: block that
-        #           reads it, with no branch in between
-        # Audited 2026-11-27.
-        "hoff", "missed",
-    },
+    # _reconcile_positions USED TO HAVE TWENTY-TWO ENTRIES HERE and now has
+    # none, so it is gone from this list entirely.
+    #
+    # Not one of them was ever a real risk. They accumulated because CPython
+    # only flow-tracks a function's first 64 locals and that one had 91 across
+    # 871 lines; past the limit the compiler stops proving anything and flags
+    # names that are plainly bound. The list grew by two or three on
+    # 2026-11-24, 11-26 and 11-27 -- each time for a change that had nothing to
+    # do with the names being flagged -- and every addition made this guard a
+    # little blinder to the thing it exists for.
+    #
+    # 2026-11-27: the two big correction loops moved into
+    # _reconcile_follower_holdings and _reconcile_master_holdings. All three
+    # functions are now comfortably under the limit and all three report ZERO
+    # possibly-unbound locals, so the guard is answering from real flow
+    # analysis again rather than from a list of exemptions.
 }
 
-# NOTE for whoever adds the next local to _reconcile_positions: this list grows
-# by two or three names every time, not because anything got less safe but
-# because CPython stops flow-tracking after 64 locals and this function is well
-# past that. The real fix is to break it up, which is a refactor of the
-# reconciler's hot path and wants its own change rather than riding along with
-# a bug fix. Until then: verify the flagged name is genuinely dominated by an
-# assignment, say so here, and move on.
+# NOTE for whoever adds the next local to the reconcile pass: if a name shows
+# up here, do NOT reach for the baseline first. The three reconcile functions
+# are under the 64-local limit, so a flag from them now means the compiler
+# genuinely cannot prove the name is bound -- which is what `held` was on
+# 2026-11-19. Read the code before you exempt anything, and if a function is
+# drifting back over the limit, split it instead of widening this list.
 
 SAFE = set(dir(__builtins__)) | {"self"}
+
+
+# The reconcile pass is THREE functions since 2026-11-27 — the per-follower
+# driver plus the two correction loops it calls. The structural checks below
+# ask "does the pass still have this property", not "is this text in that one
+# function", so they read all three. Written as a list rather than inlined so
+# that a fourth piece has one place to be added.
+RECONCILE_PARTS = ("_reconcile_positions",
+                   "_reconcile_follower_holdings",
+                   "_reconcile_master_holdings")
+
+
+def reconcile_source() -> str:
+    """Source of the whole reconcile pass, as one string."""
+    return chr(10).join(inspect.getsource(getattr(CopyEngine, n))
+                        for n in RECONCILE_PARTS)
 
 
 def check(name, got, want):
@@ -181,7 +181,7 @@ def test_held_is_bound_on_every_path():
 
 def test_the_close_alert_uses_the_close_branch_s_own_size():
     print("\n3. and it reports the size that branch actually has")
-    body = inspect.getsource(CopyEngine._reconcile_positions)
+    body = reconcile_source()
     check("built from fsz", 'fol.get("name"), int(abs(fsz)), 0, msz)' in body, True)
     check("no longer from held", 'fol.get("name"), held, 0, msz)' in body, False)
 
@@ -221,7 +221,7 @@ def test_one_raise_costs_the_whole_pass():
     try/except, so whichever leg raised first cancelled every other leg -- and
     the OPEN pass below it as well."""
     print("\n6. the blast radius it used to have")
-    body = inspect.getsource(CopyEngine._reconcile_positions)
+    body = reconcile_source()
     check("the pass is still wrapped per follower",
           "reconcile_positions error for" in body, True)
     for kind in ("topup", "trim", "close", "open"):
@@ -274,7 +274,7 @@ def test_a_bad_leg_no_longer_takes_the_others_with_it():
 
 def test_both_correction_loops_isolate_their_legs():
     print("\n8. and the engine really is built that way")
-    body = inspect.getsource(CopyEngine._reconcile_positions)
+    body = reconcile_source()
     check("close/trim legs are isolated",
           'f"reconcile: close/trim pass failed for "' in body, True)
     check("open legs are isolated",
@@ -288,7 +288,7 @@ def test_a_crashed_correction_is_announced():
     was supposed to CORRECT. The position simply stays wrong. It ran twelve
     times as a log WARNING while four legs sat unmatched."""
     print("\n9. a crashed correction reaches Telegram, not just the log")
-    body = inspect.getsource(CopyEngine._reconcile_positions)
+    body = reconcile_source()
     check("it alerts", body.count('key=f"legerr:{fid}:{sym}"'), 2)
     check("once per episode, not once per pass",
           body.count('key=f"legerr:{fid}:{sym}", window=tg.ONCE_WINDOW,'), 2)
