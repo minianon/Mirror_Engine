@@ -369,8 +369,50 @@ class OrderExecutor:
                 "failure_reason": reason, "execution_time_ms": execution_time_ms,
             }
 
-        # Neither FOK nor the plain market order filled anything — genuinely no
-        # liquidity on the book for this symbol right now.
+        # NOTHING FILLED — but there are two very different reasons for that, and
+        # calling both "no liquidity" cost the desk two false alarms.
+        #
+        # A CLOSE that fills nothing because the position is ALREADY GONE is not a
+        # failure: the follower's own stop got there first. 2026-12-01 02:15 on
+        # C-BTC-61400-011226, two hundred milliseconds apart:
+        #
+        #   02:15:42.688  [FILL] Dhwani1 filled 2997 @ 38   (its own stop)
+        #   02:15:42.898  Market fallback failed — no liquidity
+        #
+        # which raised "Liquidity Unavailable" and "Mirror Failed" for a leg that
+        # had closed itself exactly as designed. So ask the exchange before
+        # accusing it: an exit with nothing left to exit is a no-op, logged and
+        # recorded as skipped, with no alert.
+        if is_exit:
+            try:
+                _held = 0.0
+                for _p in await client.get_positions():
+                    if (_p.get("product_symbol") or _p.get("symbol")) == symbol:
+                        _held = abs(float(_p.get("size") or 0))
+                        break
+                if _held <= 0:
+                    reason = ("nothing left to close — the follower was already flat "
+                              "(its own stop or an earlier close got there first)")
+                    logger.info(f"Copy close for {account_name} on {symbol}: {reason}")
+                    db.table("trade_copies").update({
+                        "status": "skipped", "failure_reason": reason,
+                    }).eq("id", copy_id).execute()
+                    return {
+                        "account_id": account_id, "account_name": account_name,
+                        "status": "skipped", "execution_price": None,
+                        "slippage_pct": None, "filled_quantity": 0,
+                        "requested_quantity": order_size, "failure_reason": reason,
+                        "execution_time_ms": execution_time_ms,
+                    }
+            except Exception as _e:
+                # Unreadable book: fall through and report it as before. Never let
+                # this check turn a real failure into silence.
+                logger.warning(
+                    f"Could not confirm {account_name}'s position on {symbol} before "
+                    f"reporting an unfilled close ({_e}) — reporting it"
+                )
+
+        # Genuinely nothing on the book for this symbol right now.
         reason = (f"Not filled: no liquidity for {order_size} lots on {symbol} "
                   f"(FOK + market both empty) — {'close' if is_exit else 'entry'} skipped")
         logger.error(f"Copy {'close' if is_exit else 'entry'} not filled for {account_name} on {symbol}: {reason}")

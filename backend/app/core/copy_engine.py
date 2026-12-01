@@ -5885,6 +5885,43 @@ class CopyEngine:
                     )
                     return
                 for _f in _followers:
+                    # HANDS-OFF WINS. If this leg is marked hands-off, the engine
+                    # has already SEEN the master's stop fire — `master_stop_filled`
+                    # with reason == "stop_trigger", positive evidence off the
+                    # websocket — and decided the follower's own stop closes it.
+                    # Force-closing here contradicts a decision taken seconds
+                    # earlier with better information.
+                    #
+                    # It did exactly that on 2026-12-01 02:15 on C-BTC-61400-011226:
+                    #
+                    #   02:15:40  hands-off marked for 2 followers — master SL/TP
+                    #             triggered; their own stops will close these legs
+                    #   02:15:45  Master exited MANUALLY — closing their legs now
+                    #
+                    # Dhwani1's own stop had already filled at 38; the redundant
+                    # close then failed with "no liquidity" and raised two false
+                    # alarms. Dhwani2 was market-closed at 86% slippage on a book
+                    # that was empty — the cost of the contradiction.
+                    #
+                    # WHY THE CLASSIFIER CANNOT SEE THIS. _classify_master_exit
+                    # reads the most recent filled order for a stop_order_type,
+                    # but when a stop triggers Delta CANCELS the stop order and
+                    # fills through a new plain one:
+                    #
+                    #   1730799612  buy 3000  filled 3000  stop_order_type=None
+                    #   1730659403  buy 3000  filled 0     stop_loss_order, cancelled
+                    #
+                    # So a triggered stop is indistinguishable from a manual close
+                    # in that history, and it answered "manual" 24 times out of 24
+                    # in the retained logs — the "sl_tp" branch had never once run.
+                    if await ledger.is_hands_off(
+                            self.redis, _f.get("owner_id"), _f.get("id"), symbol):
+                        logger.info(
+                            f"Master exited {symbol}: leaving {_f.get('name')} to its "
+                            f"own stop — this leg is hands-off (its master's SL/TP "
+                            f"fired), so the 'manual exit' reading is wrong here"
+                        )
+                        continue
                     _c = await self._get_follower_client(_f)
                     if _c is None:
                         continue
