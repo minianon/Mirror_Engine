@@ -32,6 +32,13 @@ class PositionResponse(BaseModel):
     entry_price: float
     current_price: Optional[float] = None
     unrealized_pnl: Optional[float] = None
+    # Premium in or out on this leg. DECLARED HERE BECAUSE response_model
+    # SILENTLY DROPS WHAT IT DOES NOT KNOW: _format_live_position has been
+    # setting this field, FastAPI was removing it on the way out, and the
+    # dashboard -- seeing nothing -- fell back to deriving it from `quantity`,
+    # which this model carries UNSIGNED. Every leg then read as a debit and
+    # the group total came to -845.31 against accounts of +4.12 and +3.84.
+    realized_cashflow: Optional[float] = None
     sl_price: Optional[float] = None
     tp_price: Optional[float] = None
     sync_status: SyncStatus = SyncStatus.unknown

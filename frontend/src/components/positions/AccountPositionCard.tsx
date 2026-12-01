@@ -238,7 +238,14 @@ export function AccountPositionCard({ acc, compact = false }: { acc: any; compac
 export function positionCashflow(p: any): number {
   const direct = num(p.realized_cashflow) ?? num(p.cashflow);
   if (direct != null) return direct;
-  const size = num(p.size) ?? num(p.quantity) ?? 0;
+  // `size` is signed; `quantity` is NOT -- the list payload carries the
+  // absolute figure with the direction in `side`. Reading quantity as if it
+  // were signed turns every short into a debit, which is how a group of two
+  // accounts holding +4.12 and +3.84 totalled -845.31.
+  const signed = num(p.size);
+  const size = signed != null
+    ? signed
+    : (num(p.quantity) ?? 0) * (String(p.side).toLowerCase() === 'short' ? -1 : 1);
   const cv = num(p.product?.contract_value) ?? 0.001;
   const entry = num(p.entry_price);
   return entry != null ? -(size * cv * entry) : 0;
