@@ -43,6 +43,7 @@ it (Prathav, 2026-09-01). Every path now ASKS, and acts only on positive evidenc
 of a manual close. sl_tp and unknown are both left alone.
 """
 import asyncio
+import inspect
 import os
 import sys
 
@@ -64,6 +65,16 @@ MASTER_ROW = {"id": "m1", "api_key": "k", "api_secret": "s", "environment": "liv
 FOLLOWER = {"id": "f1", "name": "Mini Prathav", "allocation_mode": "auto_ratio",
             "allocation_value": None, "balance": 77.99850969,
             "master_balance": 6980.00663611, "available_margin": 77.99850969}
+
+
+# The mirror path is TWO functions since 2026-12-01: _mirror_place prepares the
+# event and loops followers, _mirror_place_one does the work for one of them.
+# These checks ask whether the PATH still has a property, so they read both.
+_MIRROR_PARTS = ("_mirror_place", "_mirror_place_one")
+
+
+def _mirror_path_source(cls) -> str:
+    return chr(10).join(inspect.getsource(getattr(cls, n)) for n in _MIRROR_PARTS)
 
 
 def check(name, got, want):
@@ -372,8 +383,7 @@ async def test_an_opening_order_must_not_read_as_a_close():
     # reads fresh AND keeps asking for up to half a second; the guarantee this
     # check is defending is stronger than it was, not weaker. See
     # tests/test_flat_read_race.py.
-    import inspect
-    src = inspect.getsource(CopyEngine._mirror_place)
+    src = _mirror_path_source(CopyEngine)
     after_zero = src.split("if msigned == 0:")[1][:220]
     check("routing re-resolves a zero rather than trusting it",
           "_master_flat_or_lagging" in after_zero, True)

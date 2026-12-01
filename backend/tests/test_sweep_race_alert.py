@@ -131,7 +131,9 @@ def test_the_live_path_is_untouched():
     the order is already placed before the question is even asked."""
     print("\n7. nothing here applies to a live mirror")
     inspect = __import__("inspect")
-    place = inspect.getsource(ce.CopyEngine._mirror_place)
+    # _mirror_place split on 2026-12-01; the per-follower work, and so the
+    # reconcile branch, now lives in _mirror_place_one.
+    place = inspect.getsource(ce.CopyEngine._mirror_place_one)
     announce = inspect.getsource(ce.CopyEngine._announce_sweep_fill)
 
     check("the age gate lives in the announcer, not the mirror path",

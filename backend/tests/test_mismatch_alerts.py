@@ -65,6 +65,16 @@ FOLLOWER = "JD algo3"
 LEG = "C-BTC-64000-201126"
 
 
+# The mirror path is TWO functions since 2026-12-01: _mirror_place prepares the
+# event and loops followers, _mirror_place_one does the work for one of them.
+# These checks ask whether the PATH still has a property, so they read both.
+_MIRROR_PARTS = ("_mirror_place", "_mirror_place_one")
+
+
+def _mirror_path_source(cls) -> str:
+    return chr(10).join(inspect.getsource(getattr(cls, n)) for n in _MIRROR_PARTS)
+
+
 def check(name, got, want):
     ok = got == want
     print("  " + ("PASS" if ok else "FAIL") + "  " + name
@@ -328,7 +338,7 @@ def test_a_recovered_resting_order_is_announced():
     # _mirror_place — already past CPython's 64-local limit — did not gain
     # another name. Both halves are read: the gating still lives on the mirror
     # path, the message in the announcer.
-    src = inspect.getsource(CopyEngine._mirror_place)
+    src = _mirror_path_source(CopyEngine)
     announce = inspect.getsource(CopyEngine._announce_sweep_fill)
     check("gated on the sweep",
           '(event or {}).get("source") == "reconcile"' in src, True)

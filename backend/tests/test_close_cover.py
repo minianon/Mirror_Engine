@@ -63,6 +63,16 @@ SYMBOL = "C-BTC-65000-201126"
 FOLLOWER = {"id": "follower-algo3", "name": "JD algo3"}
 
 
+# The mirror path is TWO functions since 2026-12-01: _mirror_place prepares the
+# event and loops followers, _mirror_place_one does the work for one of them.
+# These checks ask whether the PATH still has a property, so they read both.
+_MIRROR_PARTS = ("_mirror_place", "_mirror_place_one")
+
+
+def _mirror_path_source(cls) -> str:
+    return chr(10).join(inspect.getsource(getattr(cls, n)) for n in _MIRROR_PARTS)
+
+
 def check(name, got, want):
     ok = got == want
     print("  " + ("PASS" if ok else "FAIL") + "  " + name
@@ -256,7 +266,7 @@ def test_an_unreadable_counter_never_blocks_a_mirror():
 
 def test_the_engine_uses_both():
     print("\n16. both are actually wired into the mirror path")
-    src = inspect.getsource(CopyEngine._mirror_place)
+    src = _mirror_path_source(CopyEngine)
     check("the close is capped", "self._cap_close_to_room(" in src, True)
     check("only for reduce-only", "if reduce_only and int(qty) >= 1" in src, True)
     check("the backstop counts", "self._count_vanished(" in src, True)

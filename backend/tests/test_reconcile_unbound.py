@@ -62,11 +62,24 @@ BASELINE = {
     # self-heal, `follower_order_id` and `resp_obj` after a successful place.
     # Correlated, so unreachable in practice, and not provable. Audited
     # 2026-11-20.
-    "_mirror_place": {
-        # "leg" and "sl" left on 2026-11-24 when the stop placement became one
-        # awaited call (_follower_trigger) -- no longer possibly unbound.
-        "_prev_v", "foid", "follower_order_id", "held", "leg_key",
-        "resp_obj", "result", "why_zero",
+    # _mirror_place itself is CLEAN since 2026-12-01: the per-follower body
+    # moved into _mirror_place_one, taking it from 1,098 lines and 94 locals to
+    # 260 and 41, and its eight exemptions to none.
+    #
+    # _mirror_place_one inherits four of those eight. Each is bound in one
+    # branch and read in another that only runs when the first did -- `_prev_v`
+    # under `if _resized`, `follower_order_id` and `resp_obj` after a
+    # successful place, `why_zero` on the zero-quantity path. Correlated, so
+    # unreachable in practice, and not provable. The other four
+    # (`foid`, `held`, `leg_key`, `result`) stopped being flagged at all once
+    # the function was small enough for CPython to track them -- which is the
+    # whole point of splitting it. Audited 2026-11-20, re-audited 2026-12-01.
+    #
+    # It is still over the 64-local limit (77), so this list is not yet empty.
+    # Splitting the sizing branches out would finish the job; they signal "skip
+    # this follower", so that is a change of shape rather than a move.
+    "_mirror_place_one": {
+        "_prev_v", "follower_order_id", "resp_obj", "why_zero",
     },
     # _reconcile_positions USED TO HAVE TWENTY-TWO ENTRIES HERE and now has
     # none, so it is gone from this list entirely.
