@@ -20,6 +20,27 @@ from app.services import telegram_client as tg
 logger = logging.getLogger(__name__)
 
 
+def _master_order_age(event: dict | None) -> float | None:
+    """Seconds since the MASTER placed this order, or None if it cannot be told.
+
+    None means "no idea", and every caller must treat that as "say something"
+    rather than "stay quiet" — a missing timestamp is not evidence that
+    anything is fine.
+    """
+    raw = (event or {}).get("master_order_created_at")
+    if raw in (None, ""):
+        return None
+    try:
+        from app.core.fill_compare import parse_ts
+        dt = parse_ts(raw)
+        if dt is None:
+            return None
+        from datetime import datetime, timezone
+        return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds())
+    except Exception:
+        return None
+
+
 def _nothing_to_protect(exc, body: str = "") -> bool:
     """Did Delta refuse a bracket because the leg is already FLAT?
 
@@ -127,6 +148,27 @@ STUCK_AFTER_SEC = float(os.getenv("STUCK_AFTER_SEC", "60"))
 # interval (10s) later is the same moment the engine itself becomes willing to
 # act, so it is as early as the engine can honestly be sure.
 MISMATCH_ALERT_AFTER_SEC = float(os.getenv("MISMATCH_ALERT_AFTER_SEC", "8"))
+
+# How long the LIVE mirror gets before the 30s sweep is allowed to call it a
+# failure. The sweep fills gaps and says so, which is right — but it cannot
+# tell "the follower never got this" from "the follower is getting it right
+# now", and it runs on its own clock:
+#
+#   2026-12-01 00:29:50.677  master places his resting exit   (live event)
+#   2026-12-01 00:29:50.766  the sweep runs — 89ms later
+#   2026-12-01 00:29:52.228  the copy is placed, once, correctly
+#
+# JD algo3 was told "the live copy never reached the exchange". It had; it was
+# still in flight. Four of these went out in the week to 2026-12-01, on the one
+# alert that is supposed to mean the live path is broken.
+#
+# Ten seconds is about three times the worst live latency actually observed
+# (0.03-1s typical, 3.65s worst on 2026-11-30 under double the usual order
+# rate). Under it the gap is still filled instantly — only the ALARM is held,
+# and the placement is logged either way. The cost is honest and worth saying:
+# a live copy that truly fails and is repaired by the sweep inside ten seconds
+# now shows up in the log rather than on the phone.
+RECONCILE_ALERT_MIN_AGE_SEC = float(os.getenv("RECONCILE_ALERT_MIN_AGE_SEC", "10"))
 
 # How many times we will place the same mirror, and watch it disappear without
 # filling, before stopping and saying so. Two retries is enough to ride out a
@@ -2023,6 +2065,57 @@ class CopyEngine:
                 )
                 return signed
         return signed
+
+    def _announce_sweep_fill(self, event, follower, symbol, side,
+                             master_order_id, master_qty, qty) -> None:
+        """The 30s sweep just placed a resting order the follower did not have.
+        Decide whether that is news.
+
+        A place that comes from the sweep means the follower was missing an
+        order the master is resting, and the desk wants to be told — that was
+        only ever a log line before. But the sweep runs on its own clock and
+        cannot tell "the follower never got this" from "the follower is
+        getting it right now":
+
+            2026-12-01 00:29:50.677  master places his resting exit (live)
+            2026-12-01 00:29:50.766  the sweep runs — 89ms later
+            2026-12-01 00:29:52.228  the copy is placed, once, correctly
+
+        JD algo3 was told "the live copy never reached the exchange". It had.
+        The order in question, 1730639957, was 0.28 seconds old when the sweep
+        looked. Four of these went out in the week to 2026-12-01, on the one
+        alert that is supposed to mean the live path is broken.
+
+        So the alarm is held while the master's order is younger than the live
+        path could plausibly need. THE GAP IS ALREADY FILLED by the time this
+        is called — only the message is in question, and the placement is
+        logged either way. An age we cannot read alerts: silence is earned,
+        not assumed.
+
+        Lives in its own method rather than inline because _mirror_place is
+        already past CPython's 64-local tracking limit, where every added name
+        makes test_reconcile_unbound's guard blinder. Moving this block out
+        gives that function one fewer local than it had.
+        """
+        age = _master_order_age(event)
+        if age is not None and age < RECONCILE_ALERT_MIN_AGE_SEC:
+            logger.info(
+                f"sweep placed {follower.get('name')}'s copy of {master_order_id} "
+                f"on {symbol} {age:.1f}s after the master placed it — the live "
+                f"mirror was still in flight, not missing; no alert"
+            )
+            return
+        waited = "" if age is None else f" after {age:.0f}s"
+        asyncio.create_task(tg.notify_mismatch(
+            follower.get("name"), symbol, "order",
+            follower=0, master=master_qty,
+            detail=(f"the master is resting a {side} here and the follower had "
+                    f"nothing{waited} — the live copy never reached the exchange"),
+        ))
+        asyncio.create_task(tg.notify_correction(
+            follower.get("name"), symbol, "PLACED", int(qty),
+            why="a resting order the follower was missing — "
+                "recovered by the 30s order sweep"))
 
     async def _master_recent_fill_ts(self, master_row: dict) -> dict:
         """Map {symbol: epoch seconds of the master's MOST RECENT fill}. Used to
@@ -4748,17 +4841,9 @@ class CopyEngine:
                     # log. Say both halves: what was missing, and that it is
                     # now there. (desk call 2026-11-20)
                     if (event or {}).get("source") == "reconcile":
-                        asyncio.create_task(tg.notify_mismatch(
-                            follower.get("name"), symbol, "order",
-                            follower=0, master=master_qty,
-                            detail=(f"the master is resting a {side} here and the "
-                                    f"follower had nothing — the live copy never "
-                                    f"reached the exchange"),
-                        ))
-                        asyncio.create_task(tg.notify_correction(
-                            follower.get("name"), symbol, "PLACED", int(qty),
-                            why="a resting order the follower was missing — "
-                                "recovered by the 30s order sweep"))
+                        self._announce_sweep_fill(
+                            event, follower, symbol, side,
+                            master_order_id, master_qty, qty)
 
                     # Plain LIMIT order (not a stop/bracket): if it hasn't filled
                     # after the wait+retry window, escalate to market so the follower

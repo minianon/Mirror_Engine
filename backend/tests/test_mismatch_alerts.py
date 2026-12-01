@@ -324,11 +324,17 @@ def test_a_recovered_resting_order_is_announced():
     order is the system working, not a mismatch — alerting on those would make
     the channel unreadable within an hour."""
     print("\n13. a resting order the follower had missed")
+    # The announcement moved into _announce_sweep_fill on 2026-12-01, so that
+    # _mirror_place — already past CPython's 64-local limit — did not gain
+    # another name. Both halves are read: the gating still lives on the mirror
+    # path, the message in the announcer.
     src = inspect.getsource(CopyEngine._mirror_place)
+    announce = inspect.getsource(CopyEngine._announce_sweep_fill)
     check("gated on the sweep",
           '(event or {}).get("source") == "reconcile"' in src, True)
-    check("the gap is announced", '"order",' in src, True)
-    check("and the recovery", '"PLACED", int(qty),' in src, True)
+    check("which is the only way in", '_announce_sweep_fill(' in src, True)
+    check("the gap is announced", '"order",' in announce, True)
+    check("and the recovery", '"PLACED", int(qty),' in announce, True)
 
     listener = inspect.getsource(
         __import__("app.core.trade_listener", fromlist=["TradeListener"]).TradeListener)

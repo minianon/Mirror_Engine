@@ -497,6 +497,12 @@ class TradeListener:
             "stop_order_type": order.get("stop_order_type"),
             "stop_trigger_method": order.get("stop_trigger_method"),
             "reduce_only": bool(order.get("reduce_only")),
+            # WHEN THE MASTER PLACED IT. The 30s sweep fills gaps and says so,
+            # but on its own it cannot tell "the follower never got this" from
+            # "the follower is getting it right now" — and it fires 89ms after
+            # a live place often enough to matter. See the reconcile alert in
+            # copy_engine._mirror_place.
+            "master_order_created_at": order.get("created_at"),
             # A bracket order is an SL/TP attached to a position (set via the
             # position TP/SL UI). These need Delta's bracket endpoint, not /v2/orders.
             "is_bracket": bool(order.get("bracket_order")) or str((order.get("meta_data") or {}).get("order_source") or "").startswith("positions_TP_SL"),
