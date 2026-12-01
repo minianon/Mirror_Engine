@@ -83,6 +83,10 @@ export default function PositionsPage() {
   // leave the header visibly not adding up.
   const totalBalance = (visible as any[]).reduce((s: number, a: any) => s + Number(a.balance || 0), 0);
   const totalRealised = (visible as any[]).reduce((s: number, a: any) => s + Number(a.realized_pnl_today || 0), 0);
+  // Gross trading P&L for the same cycle, before commission and funding. The
+  // gap between this and totalRealised IS what the day's trading cost.
+  const totalCashflow = (visible as any[]).reduce((s: number, a: any) => s + Number(a.cashflow_today || 0), 0);
+  const totalFees = totalCashflow - totalRealised;
   const totalToday = totalRealised + totalUnreal;
   const pnlClass = (v: number) =>
     v > 0 ? 'text-emerald-400' : v < 0 ? 'text-rose-400' : 'text-text-muted';
@@ -114,9 +118,25 @@ export default function PositionsPage() {
             </div>
           </div>
           <div>
-            <div className="text-[10px] uppercase tracking-wider text-text-muted">Realised today</div>
+            {/* NOT a calendar day any more. The P&L window runs expiry to
+                expiry (12:00 UTC), because that is the rhythm the desk trades
+                in — see _pnl_cycle_start in api/positions.py. Saying "today"
+                without saying which day is how a number gets mistrusted. */}
+            <div className="text-[10px] uppercase tracking-wider text-text-muted">Realised</div>
             <div className={`text-[15px] font-mono font-bold leading-tight ${pnlClass(totalRealised)}`}>
               {signed(totalRealised)}
+            </div>
+            <div className="text-[9px] text-text-muted mt-0.5">since 12:00 UTC expiry</div>
+          </div>
+          <div>
+            {/* What the closes made BEFORE fees, and what the fees were. Same
+                ledger read as Realised, so the two always agree. */}
+            <div className="text-[10px] uppercase tracking-wider text-text-muted">Cashflow</div>
+            <div className={`text-[15px] font-mono font-bold leading-tight ${pnlClass(totalCashflow)}`}>
+              {signed(totalCashflow)}
+            </div>
+            <div className="text-[9px] text-text-muted mt-0.5">
+              {totalFees ? `${signed(totalFees)} fees & funding` : 'gross, before fees'}
             </div>
           </div>
           <div>

@@ -15,8 +15,31 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/positions", tags=["positions"])
 
-# India market operates in IST; "today" is an IST calendar day.
+# India market operates in IST; used for display and for the daily report's day.
 IST = timezone(timedelta(hours=5, minutes=30))
+
+# THE P&L DAY IS AN EXPIRY CYCLE, NOT A CALENDAR DAY.
+#
+# Delta India's daily BTC options all expire at 12:00 UTC (17:30 IST), and the
+# desk trades in that rhythm: a position opened at 18:00 IST belongs to the
+# cycle settling the NEXT afternoon, not to the calendar day it was opened on.
+# Realised P&L was summed from IST midnight, which cuts straight through the
+# middle of a cycle — the evening's trades landed in one day's figure and the
+# morning's closes of those same trades in the next.
+#
+# Desk call, Prathav, 2026-12-01: run it expiry to expiry. So "today" here
+# means "since the last 12:00 UTC", and a figure that was split across two
+# dates now sits whole in the cycle that produced it.
+#
+# To go back to a plain UTC day instead, this is the only thing to change.
+EXPIRY_UTC_HOUR = 12
+
+
+def _pnl_cycle_start(now_utc: datetime | None = None) -> datetime:
+    """Start of the current P&L cycle: the most recent 12:00 UTC expiry."""
+    now = now_utc or datetime.now(timezone.utc)
+    todays = now.replace(hour=EXPIRY_UTC_HOUR, minute=0, second=0, microsecond=0)
+    return todays if now >= todays else todays - timedelta(days=1)
 # Ledger entry types that make up realized trading PnL for the day on Delta India.
 # 'cashflow' = realized PnL booked when a trade closes, 'settlement' = options
 # expiry settlement, 'commission' = trading fees (negative), 'funding' = perp funding.
@@ -24,13 +47,26 @@ IST = timezone(timedelta(hours=5, minutes=30))
 _REALIZED_PNL_TYPES = {"cashflow", "settlement", "commission", "funding", "pnl"}
 
 
-async def _realized_pnl_today(client: ExchangeClient) -> float:
-    """Sum realized PnL (and fees) booked since IST midnight from the wallet ledger."""
-    now_ist = datetime.now(IST)
-    start_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
-    start_utc = start_ist.astimezone(timezone.utc)
+async def _realized_pnl_today(client: ExchangeClient) -> tuple[float, float]:
+    """Realised P&L booked this EXPIRY CYCLE, as (net, gross cashflow).
+
+    The window runs from the last 12:00 UTC expiry to now — see
+    _pnl_cycle_start for why that, and not an IST calendar day.
+
+    `net` is every counted ledger type summed — cashflow, settlement,
+    commission, funding, pnl — so it already has the day's fees taken out of
+    it. `gross` is the `cashflow` entries alone: what the closes made before
+    commission and funding.
+
+    Both come from the SAME pass over the SAME ledger read, so the difference
+    between them is exactly the day's cost of trading. Deriving one from the
+    other later, from two readings taken at different moments, would make a
+    figure that should only move when a trade closes jitter on every refresh.
+    """
+    start_utc = _pnl_cycle_start()
     start_us = int(start_utc.timestamp() * 1_000_000)
     total = 0.0
+    cashflow = 0.0
     try:
         txns = await client.get_wallet_transactions(start_time_us=start_us)
         for tx in txns:
@@ -52,10 +88,17 @@ async def _realized_pnl_today(client: ExchangeClient) -> float:
                         continue
                 except Exception:
                     pass
-            total += float(tx.get("amount") or 0)
+            amt = float(tx.get("amount") or 0)
+            total += amt
+            # The gross half: trading closes only. NOT "everything except
+            # commission" — settlement and funding are real P&L but are not
+            # trading gains, and folding them in would make the difference
+            # between gross and net stop meaning "what the day cost".
+            if ttype == "cashflow":
+                cashflow += amt
     except Exception as e:
         logger.warning(f"Could not fetch realized PnL: {e}")
-    return total
+    return total, cashflow
 
 
 def _num(v):
@@ -459,7 +502,7 @@ async def _sync_accounts(accounts: list) -> list:
 
                 # Add realized PnL booked today (closed trades) so the figure
                 # survives closing positions — "today's PnL" = realized + unrealized.
-                realized_today = await _realized_pnl_today(client)
+                realized_today, cashflow_today = await _realized_pnl_today(client)
                 today_pnl += realized_today
 
                 # Both halves, written by the same pass. The screen used to
@@ -473,6 +516,7 @@ async def _sync_accounts(accounts: list) -> list:
                     db.table("accounts").update({
                         "today_pnl": round(today_pnl, 2),
                         "realized_pnl_today": round(realized_today, 2),
+                        "cashflow_today": round(cashflow_today, 2),
                     }).eq("id", acc["id"]).execute()
                 except Exception as col_err:
                     # realized_pnl_today arrives with migration 007. If the code
@@ -481,12 +525,24 @@ async def _sync_accounts(accounts: list) -> list:
                     # sync down with it — today_pnl would stop updating and the
                     # dashboard would quietly freeze. Deployment order is not
                     # worth an outage, so fall back to the old shape.
+                    # These columns arrive with migrations 007 and 009. Deployed
+                    # before either is run, this write would fail on the unknown
+                    # column and take the whole position sync down with it —
+                    # today_pnl would stop updating and the dashboard would
+                    # quietly freeze. Deployment order is not worth an outage,
+                    # so step back one shape at a time.
                     logger.warning(
-                        "realized_pnl_today not written for %s (%s); "
-                        "run migration 007 to split today's P&L.",
+                        "cashflow_today/realized_pnl_today not written for %s (%s); "
+                        "run migrations 007 and 009.",
                         acc.get("name"), col_err)
-                    db.table("accounts").update(
-                        {"today_pnl": round(today_pnl, 2)}).eq("id", acc["id"]).execute()
+                    try:
+                        db.table("accounts").update({
+                            "today_pnl": round(today_pnl, 2),
+                            "realized_pnl_today": round(realized_today, 2),
+                        }).eq("id", acc["id"]).execute()
+                    except Exception:
+                        db.table("accounts").update(
+                            {"today_pnl": round(today_pnl, 2)}).eq("id", acc["id"]).execute()
 
                 # Deletion is intentionally omitted here.
                 # WebSocket handles position closes (size=0 messages) in real time.

@@ -166,7 +166,14 @@ class AccountResponse(BaseModel):
     today_pnl: float
     # today_pnl is realised + unrealised; this is the realised half on its own,
     # so the dashboard can show the two without one hiding inside the other.
+    # Both cover the current EXPIRY CYCLE (since the last 12:00 UTC), not an
+    # IST calendar day — see _pnl_cycle_start in api/positions.py.
     realized_pnl_today: float = 0.0
+    # The same cycle's trading gains BEFORE commission and funding, so the
+    # screen can show gross beside net and the gap between them is the cost of
+    # the day's trading. Declared here because response_model silently drops
+    # anything it does not know about.
+    cashflow_today: float = 0.0
     created_at: datetime
     updated_at: datetime
     # Who owns this account. Declared here because response_model silently drops
