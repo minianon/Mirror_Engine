@@ -57,10 +57,16 @@ const MAX_MISSING = 3;
 // was simply off the right edge, and `shrink-0` is what made it impossible for
 // the row to do anything about it. basis-0 + flex-1 + min-w-0 divides the real
 // width four ways instead, so the row fits every phone rather than one.
-const PCOL_BASE = 'basis-0 flex-1 min-w-0 sm:basis-auto sm:flex-none sm:w-[6.75rem] text-right';
+// FIVE figures now, and five do not fit across a phone in one row: at 375px
+// that is ~62px each, against ~68px for a number like 17,210.95. So on a phone
+// they WRAP, three and two, each a third of the width — which is roomier than
+// the four-across it replaces. From sm: up it is one row of fixed columns, so
+// they still line up down the page however long each number is.
+const PCOL_BASE = 'min-w-0 sm:w-[6.75rem] sm:flex-none text-right';
 export const PCOL = {
   balance: PCOL_BASE,
   realised: PCOL_BASE,
+  cashflow: PCOL_BASE,
   unreal: PCOL_BASE,
   today: PCOL_BASE,
 };
@@ -122,6 +128,8 @@ function AccountRow({ acc, legs, missing, isMaster, defaultOpen, rung = null }: 
   // "right". Summing what is displayed makes the identity true by
   // construction, and makes today's figure as live as the mark it is based on.
   const realised = Number(acc.realized_pnl_today || 0);
+  // Gross trading P&L for the same cycle, before commission and funding.
+  const cashflow = Number(acc.cashflow_today || 0);
   const today = realised + unreal;
 
   return (
@@ -180,7 +188,7 @@ function AccountRow({ acc, legs, missing, isMaster, defaultOpen, rung = null }: 
 
         {/* Three figures do not fit beside a name on a phone, so there they
             take a line of their own rather than crushing it. */}
-        <span className="basis-full sm:basis-auto ml-auto sm:ml-0 w-full sm:w-auto sm:shrink-0 flex items-center justify-end gap-2 sm:gap-6 pl-0 sm:pl-0">
+        <span className="basis-full sm:basis-auto ml-auto sm:ml-0 w-full sm:w-auto sm:shrink-0 grid grid-cols-3 gap-x-2 gap-y-2 sm:flex sm:flex-nowrap sm:items-center sm:justify-end sm:gap-6 pl-0">
           <span className={PCOL.balance}>
             {/* On the number itself, always. A single header at the top of
                 the page stops explaining anything once the tables are open —
@@ -195,6 +203,10 @@ function AccountRow({ acc, legs, missing, isMaster, defaultOpen, rung = null }: 
           <span className={PCOL.realised}>
             <span className="block text-[8.5px] uppercase tracking-wider text-text-muted/70 leading-none mb-0.5">Realised</span>
             <span className={`text-[12.5px] font-mono ${pnlClass(realised)}`}>{signed(realised)}</span>
+          </span>
+          <span className={PCOL.cashflow}>
+            <span className="block text-[8.5px] uppercase tracking-wider text-text-muted/70 leading-none mb-0.5">Cashflow</span>
+            <span className={`text-[12.5px] font-mono ${pnlClass(cashflow)}`}>{signed(cashflow)}</span>
           </span>
           <span className={PCOL.unreal}>
             <span className="block text-[8.5px] uppercase tracking-wider text-text-muted/70 leading-none mb-0.5">Unreal.</span>
@@ -244,6 +256,7 @@ export function PositionGroup({ group, positions, showOwner = false, defaultOpen
   const groupUnreal = groupLegs.reduce((s, p) => s + Number(p.unrealized_pnl || 0), 0);
   // Same identity at group level, for the same reason.
   const groupRealised = members.reduce((s, a) => s + Number(a.realized_pnl_today || 0), 0);
+  const groupCashflow = members.reduce((s, a) => s + Number(a.cashflow_today || 0), 0);
   const groupToday = groupRealised + groupUnreal;
   const groupBalance = members.reduce((s, a) => s + Number(a.balance || 0), 0);
 
@@ -287,7 +300,7 @@ export function PositionGroup({ group, positions, showOwner = false, defaultOpen
           </div>
         </div>
 
-        <div className="basis-full sm:basis-auto w-full sm:w-auto sm:shrink-0 flex items-center justify-end gap-2 sm:gap-6 pl-0 sm:pl-0">
+        <div className="basis-full sm:basis-auto w-full sm:w-auto sm:shrink-0 grid grid-cols-3 gap-x-2 gap-y-2 sm:flex sm:flex-nowrap sm:items-center sm:justify-end sm:gap-6 pl-0">
           {/* The page labels the COLUMNS once, above. This labels the SCOPE,
               which is a different thing and the one that was missing: expanded,
               these totals sat directly on top of the master's own pair with
@@ -299,6 +312,10 @@ export function PositionGroup({ group, positions, showOwner = false, defaultOpen
           <div className={PCOL.realised}>
             <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight sm:leading-none mb-0.5 sm:whitespace-nowrap">Group realised</div>
             <div className={`text-[13px] font-mono font-bold ${pnlClass(groupRealised)}`}>{signed(groupRealised)}</div>
+          </div>
+          <div className={PCOL.cashflow}>
+            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight sm:leading-none mb-0.5 sm:whitespace-nowrap">Group cashflow</div>
+            <div className={`text-[13px] font-mono font-bold ${pnlClass(groupCashflow)}`}>{signed(groupCashflow)}</div>
           </div>
           <div className={PCOL.unreal}>
             <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight sm:leading-none mb-0.5 sm:whitespace-nowrap">Group unreal.</div>

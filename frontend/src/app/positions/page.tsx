@@ -83,10 +83,6 @@ export default function PositionsPage() {
   // leave the header visibly not adding up.
   const totalBalance = (visible as any[]).reduce((s: number, a: any) => s + Number(a.balance || 0), 0);
   const totalRealised = (visible as any[]).reduce((s: number, a: any) => s + Number(a.realized_pnl_today || 0), 0);
-  // Gross trading P&L for the same cycle, before commission and funding. The
-  // gap between this and totalRealised IS what the day's trading cost.
-  const totalCashflow = (visible as any[]).reduce((s: number, a: any) => s + Number(a.cashflow_today || 0), 0);
-  const totalFees = totalCashflow - totalRealised;
   const totalToday = totalRealised + totalUnreal;
   const pnlClass = (v: number) =>
     v > 0 ? 'text-emerald-400' : v < 0 ? 'text-rose-400' : 'text-text-muted';
@@ -125,18 +121,6 @@ export default function PositionsPage() {
             <div className="text-[10px] uppercase tracking-wider text-text-muted">Realised</div>
             <div className={`text-[15px] font-mono font-bold leading-tight ${pnlClass(totalRealised)}`}>
               {signed(totalRealised)}
-            </div>
-            <div className="text-[9px] text-text-muted mt-0.5">since 12:00 UTC expiry</div>
-          </div>
-          <div>
-            {/* What the closes made BEFORE fees, and what the fees were. Same
-                ledger read as Realised, so the two always agree. */}
-            <div className="text-[10px] uppercase tracking-wider text-text-muted">Cashflow</div>
-            <div className={`text-[15px] font-mono font-bold leading-tight ${pnlClass(totalCashflow)}`}>
-              {signed(totalCashflow)}
-            </div>
-            <div className="text-[9px] text-text-muted mt-0.5">
-              {totalFees ? `${signed(totalFees)} fees & funding` : 'gross, before fees'}
             </div>
           </div>
           <div>
@@ -196,6 +180,7 @@ export default function PositionsPage() {
                 const bal = accs.reduce((s: number, a: any) => s + Number(a.balance || 0), 0);
 
                 const real = accs.reduce((s: number, a: any) => s + Number(a.realized_pnl_today || 0), 0);
+                const cash = accs.reduce((s: number, a: any) => s + Number(a.cashflow_today || 0), 0);
                 const day = real + unreal;
                 return (
                   <OwnerSection key={o.ownerId} email={o.email}
@@ -208,6 +193,8 @@ export default function PositionsPage() {
                       { label: 'Total balance', value: money(bal) },
                       { label: 'Total realised', value: signed(real),
                         tone: real > 0 ? 'pos' : real < 0 ? 'neg' : 'flat' },
+                      { label: 'Total cashflow', value: signed(cash),
+                        tone: cash > 0 ? 'pos' : cash < 0 ? 'neg' : 'flat' },
                       { label: 'Total unreal.', value: legs.length ? signed(unreal) : '—',
                         tone: unreal > 0 ? 'pos' : unreal < 0 ? 'neg' : 'flat' },
                       { label: 'Total today', value: signed(day), tone: day > 0 ? 'pos' : day < 0 ? 'neg' : 'flat' },
