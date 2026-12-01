@@ -3792,6 +3792,234 @@ class CopyEngine:
         logger.debug("exit event ignored (%s) — followers close via their own jittered SL/TP", (event or {}).get("symbol"))
         return
 
+    async def _mirror_bracket_leg(
+            self, *, client, follower, event, master_order_id, symbol,
+            order_type, limit_price, stop_price, stop_order_type, trigger_method,
+            product_id, qty, is_bracket, is_update, owner_id, _hist_leg) -> None:
+        """Mirror an SL/TP that the master attached to a POSITION (Delta's
+        bracket endpoint), for one follower.
+
+        Lifted out of _mirror_place_one unchanged. It was the cleanest block in
+        there to move: it ended in a bare `return`, so it had no internal escape
+        at all — the caller now does that `return` instead, and the body came
+        across without a single line changed.
+
+        WHY IT MOVED. _mirror_place_one still held 77 locals after the first
+        split, and CPython only flow-tracks the first 64. Past that the compiler
+        stops proving anything and test_reconcile_unbound's guard — which exists
+        because an UnboundLocalError took the reconciler down for twelve
+        consecutive passes on 2026-11-19 — goes blind. This block owns eleven
+        locals that nothing else in the function touches.
+        """
+        existing_foid = await self.redis.hget(f"ordermap:{master_order_id}", follower["id"])
+        # Self-heal: if this is an edit but we have no mapped follower order
+        # (e.g. the bracket was created before id-tracking), find the
+        # follower's matching bracket order on the exchange.
+        if is_update and not existing_foid:
+            try:
+                orders = []
+                for st in ("pending", "open"):
+                    try:
+                        orders += await client.get_open_orders(state=st)
+                    except Exception:
+                        pass
+                match = next(
+                    (o for o in orders
+                     if str(o.get("product_id")) == str(product_id)
+                     and o.get("stop_order_type") == stop_order_type),
+                    None,
+                )
+                if match and match.get("id"):
+                    existing_foid = str(match["id"])
+                    await self.redis.hset(f"ordermap:{master_order_id}", follower["id"], existing_foid)
+            except Exception as e:
+                logger.warning(f"Bracket self-heal lookup failed for {follower['name']}: {e}")
+        jittered_stop = await self._follower_trigger(
+            client, follower, symbol, stop_price, trigger_method,
+            owner_id, (event or {}).get('master_account_id'))
+        edited = False
+        if is_update and existing_foid:
+            # Master EDITED the SL/TP price -> edit the follower's existing
+            # bracket order rather than creating a new one (which 400s).
+            try:
+                resp = await client.edit_order(existing_foid, product_id=product_id, stop_price=jittered_stop, stop_trigger_method=trigger_method)
+                new_id = (resp.get("result") or {}).get("id") if isinstance(resp, dict) else None
+                if new_id and str(new_id) != str(existing_foid):
+                    await self.redis.hset(f"ordermap:{master_order_id}", follower["id"], str(new_id))
+                logger.info(f"Updated bracket {master_order_id} ({stop_order_type}) -> {follower['name']} order {new_id or existing_foid} @ {jittered_stop} (master {stop_price})")
+                edited = True
+            except Exception as e:
+                body = getattr(getattr(e, "response", None), "text", "")
+                logger.warning(f"Bracket edit failed for {follower['name']} ({e} {body}); re-placing SL/TP so the update still reflects.")
+        if not edited:
+            # Either a fresh bracket, or the edit failed because the
+            # follower's order was gone (deleted / replaced) — (re)place it
+            # so a master update always reflects on the FIRST try.
+            try:
+                leg = {"order_type": order_type, "stop_price": str(jittered_stop)}
+                if order_type == "limit_order" and limit_price is not None:
+                    leg["limit_price"] = str(limit_price)
+                sl = leg if stop_order_type == "stop_loss_order" else None
+                tp = leg if stop_order_type == "take_profit_order" else None
+                resp = await client.place_bracket(
+                    product_id=product_id, stop_loss=sl, take_profit=tp, trigger_method=trigger_method
+                )
+                result = resp.get("result", resp) if isinstance(resp, dict) else {}
+                leg_key = "stop_loss_order" if sl else "take_profit_order"
+                foid = (result.get(leg_key) or {}).get("id") if isinstance(result, dict) else None
+                if foid:
+                    await self.redis.hset(f"ordermap:{master_order_id}", follower["id"], str(foid))
+                    await self.redis.expire(f"ordermap:{master_order_id}", 7 * 24 * 3600)
+                    await ledger.record_follower_leg(
+                        self.redis, master_order_id, follower["id"],
+                        status="placed", follower_order_id=foid,
+                    )
+                    _hist_leg(follower, status="pending", requested=qty,
+                              follower_order_id=foid)
+                logger.info(f"Mirrored bracket {master_order_id} ({stop_order_type}, trigger={trigger_method}) -> {follower['name']}")
+            except Exception as e:
+                body = getattr(getattr(e, "response", None), "text", "")
+                if _nothing_to_protect(e, body):
+                    logger.info(
+                        f"Bracket {master_order_id} for {follower['name']} on "
+                        f"{symbol}: the leg is already flat — nothing to protect"
+                    )
+                else:
+                    logger.error(f"Failed to (re)place bracket to {follower['name']}: {e} {body}")
+
+    async def _size_entry_leg(
+            self, *, client, follower, master_row, master_order_id, master_qty,
+            symbol, side, ref_price, qty, reduce_only, is_protective_order,
+            is_update, _hist_leg):
+        """How many lots this follower should OPEN for a master entry.
+
+        Returns the quantity, or **None meaning "skip this follower"** — the two
+        bare `return` statements this block used to carry, both of which meant
+        exactly that (one after closing a leg the master has left, one when the
+        follower is already at target). `qty` goes in and comes back so a path
+        that does not resize it returns what it was handed, which is what
+        falling out of the old block did.
+
+        Lifted out of _mirror_place_one otherwise unchanged. It owns nine locals
+        — the ladder maths, the rungs, the held/target pair — that nothing else
+        in that function touches, and that function was two over CPython's
+        64-local flow-tracking limit. Past that limit the compiler stops proving
+        bindings and test_reconcile_unbound's guard goes blind, which is the
+        whole reason for splitting rather than exempting.
+        """
+        # FRESH, not the 3s cache. A stale book is half of the
+        # double-count: the arriving order had already filled into m_pos
+        # while the cached snapshot still listed it as resting.
+        entry_rungs = await self._master_resting_entries(master_row, symbol, fresh=True)
+        m_pos = await self._master_position_size(master_row, symbol)
+        if entry_rungs is not None and m_pos is not None:
+            # Inject this order as a rung ONLY if it is genuinely still
+            # resting. The arriving event is normally authoritative on
+            # that — the REST snapshot can lag the WS — but a STALE event
+            # describes a world that has moved on, and `m_pos` already
+            # contains the lots of an order that has since filled. Adding
+            # it again counts the same lots twice: once as the position
+            # they became, once as an order still waiting to fill.
+            #
+            # Observed 2026-08-27, P-BTC-74500-280826: the master's 2750
+            # sell filled at 02:18:46, a 7.14s-stale "open" event arrived
+            # at 02:18:49, would_hold came out at 5500 instead of 2750,
+            # and the follower opened 62 lots against a target of 31. The
+            # reconciler trimmed it back a minute later, so the position
+            # ended right and only the round-trip cost showed.
+            filled_entry = await self._master_order_settled(
+                master_row, master_order_id,
+                any(rid == str(master_order_id) for rid, _ in entry_rungs),
+            )
+            held_now = await self._follower_held(client, follower["id"], symbol)
+            if filled_entry:
+                # TWO MASTER ENTRIES FILLING SECONDS APART: count our copy
+                # of his previous order too (see _held_plus_resting).
+                held_now = await self._held_plus_resting(client, symbol, side, held_now)
+            laddered, target_total, to_open, entry_rungs = self._entry_open_qty(
+                filled_entry=filled_entry,
+                entry_rungs=entry_rungs,
+                m_pos=float(m_pos),
+                held_now=held_now,
+                master_order_id=master_order_id,
+                # What still RESTS of this order: a part-filled order's
+                # filled lots are already in m_pos (see the hint).
+                master_qty=float(self.__dict__.get("_master_unfilled_hint", {}).get(str(master_order_id), master_qty)),
+                target_fn=lambda lots: self.risk_engine.calculate_follower_quantity(
+                    lots, ref_price, follower, round_up=True, min_one=False
+                ),
+            )
+            if filled_entry:
+                logger.info(
+                    f"Filled-entry open for {follower['name']} on {symbol}: master's entry "
+                    f"already filled (master holds {m_pos:.0f}), follower holds {held_now} "
+                    f"-> target {target_total}, opening {laddered}"
+                )
+            else:
+                logger.info(
+                    f"Ladder open for {follower['name']} on {symbol}: rung {master_qty:.0f} of "
+                    f"{sum(sz for _, sz in entry_rungs):.0f} resting (master holds {m_pos:.0f}), "
+                    f"follower holds {held_now} -> target {target_total}, to open {to_open}, "
+                    f"this rung {laddered} (per-rung ceil would have been {qty})"
+                )
+            qty = laddered
+            if laddered < 1:
+                # SAFETY NET for a misrouted CLOSE. This is the "place
+                # opening orders" path — it can only open, so when it works
+                # out that nothing needs opening it returns. But a master
+                # CLOSE that gets routed here (its position already read 0
+                # by the time we evaluated, so the order looked like a fresh
+                # entry) lands in exactly this branch: master flat, target 0,
+                # follower still holding. It logged the mismatch out loud and
+                # walked away, because closing is not this path's job —
+                # 2026-09-01 01:27:41 on P-BTC-78200-010926: "follower holds
+                # 12 -> target 0, opening 0", then 12 lots sat in an
+                # abandoned position for 6m30s.
+                #
+                # The routing fix in _mirror_place should stop most of these
+                # arriving. This catches the rest. It must NOT close blindly:
+                # if the master's SL/TP fired, the follower's own jittered
+                # stop closes that leg and force-closing churns it (Prathav,
+                # 2026-09-01). So ask, and act only on positive evidence of a
+                # manual close; sl_tp and unknown are both left alone.
+                if (filled_entry and held_now > 0 and int(target_total) == 0
+                        and float(m_pos) == 0 and master_row):
+                    _ek = await self._classify_master_exit(master_row, symbol)
+                    if _ek == "manual":
+                        logger.info(
+                            f"Misrouted master close on {symbol} for "
+                            f"{follower['name']}: reached the open path with "
+                            f"master flat and follower holding {held_now} of "
+                            f"target 0 — exit reads 'manual', closing now "
+                            f"instead of waiting for the reconciler."
+                        )
+                        await self._close_follower_position(
+                            client, symbol, follower.get("name", ""),
+                        )
+                        return None
+                    logger.info(
+                        f"Misrouted master close on {symbol} for "
+                        f"{follower['name']}: master flat, follower holds "
+                        f"{held_now} of target 0, but exit reads '{_ek}' — "
+                        f"not force-closing; its own stop or the reconciler "
+                        f"handles it."
+                    )
+                # A legitimate zero — the follower is already where the
+                # master's book would put it. Distinguish it from the
+                # "sizing unavailable" zero below, which is a failure.
+                logger.info(
+                    f"No open needed for {follower['name']} on {symbol}: holds "
+                    f"{held_now} of target {int(target_total)}"
+                )
+                await ledger.record_follower_leg(
+                    self.redis, master_order_id, follower["id"], status="skipped",
+                    reason=f"already at target {int(target_total)} (holds {held_now})",
+                )
+                _hist_leg(follower, status="skipped", requested=0,
+                          reason=f"already at target {int(target_total)} (holds {held_now})")
+                return None
+        return qty
+
     async def _mirror_place_one(
             self, *, follower, event, master_row, master_order_id, master_qty,
             master_balance, symbol, side, order_type, limit_price, stop_price,
@@ -4059,117 +4287,14 @@ class CopyEngine:
         # fills (position + all resting entries), scaled to the follower, minus
         # what the follower already holds — then split across the rungs.
         if (not reduce_only) and (not is_protective_order) and (not is_update) and master_row:
-            # FRESH, not the 3s cache. A stale book is half of the
-            # double-count: the arriving order had already filled into m_pos
-            # while the cached snapshot still listed it as resting.
-            entry_rungs = await self._master_resting_entries(master_row, symbol, fresh=True)
-            m_pos = await self._master_position_size(master_row, symbol)
-            if entry_rungs is not None and m_pos is not None:
-                # Inject this order as a rung ONLY if it is genuinely still
-                # resting. The arriving event is normally authoritative on
-                # that — the REST snapshot can lag the WS — but a STALE event
-                # describes a world that has moved on, and `m_pos` already
-                # contains the lots of an order that has since filled. Adding
-                # it again counts the same lots twice: once as the position
-                # they became, once as an order still waiting to fill.
-                #
-                # Observed 2026-08-27, P-BTC-74500-280826: the master's 2750
-                # sell filled at 02:18:46, a 7.14s-stale "open" event arrived
-                # at 02:18:49, would_hold came out at 5500 instead of 2750,
-                # and the follower opened 62 lots against a target of 31. The
-                # reconciler trimmed it back a minute later, so the position
-                # ended right and only the round-trip cost showed.
-                filled_entry = await self._master_order_settled(
-                    master_row, master_order_id,
-                    any(rid == str(master_order_id) for rid, _ in entry_rungs),
-                )
-                held_now = await self._follower_held(client, follower["id"], symbol)
-                if filled_entry:
-                    # TWO MASTER ENTRIES FILLING SECONDS APART: count our copy
-                    # of his previous order too (see _held_plus_resting).
-                    held_now = await self._held_plus_resting(client, symbol, side, held_now)
-                laddered, target_total, to_open, entry_rungs = self._entry_open_qty(
-                    filled_entry=filled_entry,
-                    entry_rungs=entry_rungs,
-                    m_pos=float(m_pos),
-                    held_now=held_now,
-                    master_order_id=master_order_id,
-                    # What still RESTS of this order: a part-filled order's
-                    # filled lots are already in m_pos (see the hint).
-                    master_qty=float(self.__dict__.get("_master_unfilled_hint", {}).get(str(master_order_id), master_qty)),
-                    target_fn=lambda lots: self.risk_engine.calculate_follower_quantity(
-                        lots, ref_price, follower, round_up=True, min_one=False
-                    ),
-                )
-                if filled_entry:
-                    logger.info(
-                        f"Filled-entry open for {follower['name']} on {symbol}: master's entry "
-                        f"already filled (master holds {m_pos:.0f}), follower holds {held_now} "
-                        f"-> target {target_total}, opening {laddered}"
-                    )
-                else:
-                    logger.info(
-                        f"Ladder open for {follower['name']} on {symbol}: rung {master_qty:.0f} of "
-                        f"{sum(sz for _, sz in entry_rungs):.0f} resting (master holds {m_pos:.0f}), "
-                        f"follower holds {held_now} -> target {target_total}, to open {to_open}, "
-                        f"this rung {laddered} (per-rung ceil would have been {qty})"
-                    )
-                qty = laddered
-                if laddered < 1:
-                    # SAFETY NET for a misrouted CLOSE. This is the "place
-                    # opening orders" path — it can only open, so when it works
-                    # out that nothing needs opening it returns. But a master
-                    # CLOSE that gets routed here (its position already read 0
-                    # by the time we evaluated, so the order looked like a fresh
-                    # entry) lands in exactly this branch: master flat, target 0,
-                    # follower still holding. It logged the mismatch out loud and
-                    # walked away, because closing is not this path's job —
-                    # 2026-09-01 01:27:41 on P-BTC-78200-010926: "follower holds
-                    # 12 -> target 0, opening 0", then 12 lots sat in an
-                    # abandoned position for 6m30s.
-                    #
-                    # The routing fix in _mirror_place should stop most of these
-                    # arriving. This catches the rest. It must NOT close blindly:
-                    # if the master's SL/TP fired, the follower's own jittered
-                    # stop closes that leg and force-closing churns it (Prathav,
-                    # 2026-09-01). So ask, and act only on positive evidence of a
-                    # manual close; sl_tp and unknown are both left alone.
-                    if (filled_entry and held_now > 0 and int(target_total) == 0
-                            and float(m_pos) == 0 and master_row):
-                        _ek = await self._classify_master_exit(master_row, symbol)
-                        if _ek == "manual":
-                            logger.info(
-                                f"Misrouted master close on {symbol} for "
-                                f"{follower['name']}: reached the open path with "
-                                f"master flat and follower holding {held_now} of "
-                                f"target 0 — exit reads 'manual', closing now "
-                                f"instead of waiting for the reconciler."
-                            )
-                            await self._close_follower_position(
-                                client, symbol, follower.get("name", ""),
-                            )
-                            return
-                        logger.info(
-                            f"Misrouted master close on {symbol} for "
-                            f"{follower['name']}: master flat, follower holds "
-                            f"{held_now} of target 0, but exit reads '{_ek}' — "
-                            f"not force-closing; its own stop or the reconciler "
-                            f"handles it."
-                        )
-                    # A legitimate zero — the follower is already where the
-                    # master's book would put it. Distinguish it from the
-                    # "sizing unavailable" zero below, which is a failure.
-                    logger.info(
-                        f"No open needed for {follower['name']} on {symbol}: holds "
-                        f"{held_now} of target {int(target_total)}"
-                    )
-                    await ledger.record_follower_leg(
-                        self.redis, master_order_id, follower["id"], status="skipped",
-                        reason=f"already at target {int(target_total)} (holds {held_now})",
-                    )
-                    _hist_leg(follower, status="skipped", requested=0,
-                              reason=f"already at target {int(target_total)} (holds {held_now})")
-                    return
+            qty = await self._size_entry_leg(
+                client=client, follower=follower, master_row=master_row,
+                master_order_id=master_order_id, master_qty=master_qty,
+                symbol=symbol, side=side, ref_price=ref_price, qty=qty,
+                reduce_only=reduce_only, is_protective_order=is_protective_order,
+                is_update=is_update, _hist_leg=_hist_leg)
+            if qty is None:
+                return
         if qty < 1:
             # Sizing unavailable (e.g. the master's balance read as 0, so the
             # ratio can't be computed). Skip rather than guess — the reconciler
@@ -4187,81 +4312,14 @@ class CopyEngine:
             return
         # Bracket SL/TP attached to a position -> use the bracket endpoint.
         if is_bracket and product_id and stop_price is not None:
-            existing_foid = await self.redis.hget(f"ordermap:{master_order_id}", follower["id"])
-            # Self-heal: if this is an edit but we have no mapped follower order
-            # (e.g. the bracket was created before id-tracking), find the
-            # follower's matching bracket order on the exchange.
-            if is_update and not existing_foid:
-                try:
-                    orders = []
-                    for st in ("pending", "open"):
-                        try:
-                            orders += await client.get_open_orders(state=st)
-                        except Exception:
-                            pass
-                    match = next(
-                        (o for o in orders
-                         if str(o.get("product_id")) == str(product_id)
-                         and o.get("stop_order_type") == stop_order_type),
-                        None,
-                    )
-                    if match and match.get("id"):
-                        existing_foid = str(match["id"])
-                        await self.redis.hset(f"ordermap:{master_order_id}", follower["id"], existing_foid)
-                except Exception as e:
-                    logger.warning(f"Bracket self-heal lookup failed for {follower['name']}: {e}")
-            jittered_stop = await self._follower_trigger(
-                client, follower, symbol, stop_price, trigger_method,
-                owner_id, (event or {}).get('master_account_id'))
-            edited = False
-            if is_update and existing_foid:
-                # Master EDITED the SL/TP price -> edit the follower's existing
-                # bracket order rather than creating a new one (which 400s).
-                try:
-                    resp = await client.edit_order(existing_foid, product_id=product_id, stop_price=jittered_stop, stop_trigger_method=trigger_method)
-                    new_id = (resp.get("result") or {}).get("id") if isinstance(resp, dict) else None
-                    if new_id and str(new_id) != str(existing_foid):
-                        await self.redis.hset(f"ordermap:{master_order_id}", follower["id"], str(new_id))
-                    logger.info(f"Updated bracket {master_order_id} ({stop_order_type}) -> {follower['name']} order {new_id or existing_foid} @ {jittered_stop} (master {stop_price})")
-                    edited = True
-                except Exception as e:
-                    body = getattr(getattr(e, "response", None), "text", "")
-                    logger.warning(f"Bracket edit failed for {follower['name']} ({e} {body}); re-placing SL/TP so the update still reflects.")
-            if not edited:
-                # Either a fresh bracket, or the edit failed because the
-                # follower's order was gone (deleted / replaced) — (re)place it
-                # so a master update always reflects on the FIRST try.
-                try:
-                    leg = {"order_type": order_type, "stop_price": str(jittered_stop)}
-                    if order_type == "limit_order" and limit_price is not None:
-                        leg["limit_price"] = str(limit_price)
-                    sl = leg if stop_order_type == "stop_loss_order" else None
-                    tp = leg if stop_order_type == "take_profit_order" else None
-                    resp = await client.place_bracket(
-                        product_id=product_id, stop_loss=sl, take_profit=tp, trigger_method=trigger_method
-                    )
-                    result = resp.get("result", resp) if isinstance(resp, dict) else {}
-                    leg_key = "stop_loss_order" if sl else "take_profit_order"
-                    foid = (result.get(leg_key) or {}).get("id") if isinstance(result, dict) else None
-                    if foid:
-                        await self.redis.hset(f"ordermap:{master_order_id}", follower["id"], str(foid))
-                        await self.redis.expire(f"ordermap:{master_order_id}", 7 * 24 * 3600)
-                        await ledger.record_follower_leg(
-                            self.redis, master_order_id, follower["id"],
-                            status="placed", follower_order_id=foid,
-                        )
-                        _hist_leg(follower, status="pending", requested=qty,
-                                  follower_order_id=foid)
-                    logger.info(f"Mirrored bracket {master_order_id} ({stop_order_type}, trigger={trigger_method}) -> {follower['name']}")
-                except Exception as e:
-                    body = getattr(getattr(e, "response", None), "text", "")
-                    if _nothing_to_protect(e, body):
-                        logger.info(
-                            f"Bracket {master_order_id} for {follower['name']} on "
-                            f"{symbol}: the leg is already flat — nothing to protect"
-                        )
-                    else:
-                        logger.error(f"Failed to (re)place bracket to {follower['name']}: {e} {body}")
+            await self._mirror_bracket_leg(
+                client=client, follower=follower, event=event,
+                master_order_id=master_order_id, symbol=symbol,
+                order_type=order_type, limit_price=limit_price,
+                stop_price=stop_price, stop_order_type=stop_order_type,
+                trigger_method=trigger_method, product_id=product_id, qty=qty,
+                is_bracket=is_bracket, is_update=is_update, owner_id=owner_id,
+                _hist_leg=_hist_leg)
             return
 
         # CLOSE via limit (reduce-only): REST a matching reduce-only limit on

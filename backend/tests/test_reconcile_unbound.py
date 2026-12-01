@@ -78,9 +78,18 @@ BASELINE = {
     # It is still over the 64-local limit (77), so this list is not yet empty.
     # Splitting the sizing branches out would finish the job; they signal "skip
     # this follower", so that is a change of shape rather than a move.
-    "_mirror_place_one": {
-        "_prev_v", "follower_order_id", "resp_obj", "why_zero",
-    },
+    # ONE name left, down from eight.
+    #
+    # _mirror_place carried eight exemptions while it was 1,098 lines and 94
+    # locals. Splitting it — _mirror_place_one on 12-01, then _mirror_bracket_leg
+    # and _size_entry_leg out of that — put every piece under CPython's 64-local
+    # tracking limit, and seven of the eight stopped being flagged at all. They
+    # were never risks; the compiler had simply given up proving them.
+    #
+    # `_prev_v` is a real correlated case, not a tracking artefact: it is bound
+    # beside `_resized` and read only under `if _resized`, which cannot be true
+    # unless the binding ran. Unprovable, unreachable, audited 2026-12-01.
+    "_mirror_place_one": {"_prev_v"},
     # _reconcile_positions USED TO HAVE TWENTY-TWO ENTRIES HERE and now has
     # none, so it is gone from this list entirely.
     #
