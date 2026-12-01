@@ -24,6 +24,7 @@ A trader works on a **master** account; every **follower** account linked to tha
 * A **group** is one master and its followers. A follower names its master (`accounts.master_id`).
 * One owner can run up to **5 masters**, each with up to **2 followers**. Groups are fully isolated: one master's fills, orders or cancels never act on another master's followers, and a follower is only ever sized against its own master.
 * Any number of owners (tenants) can use the platform; an **admin** sees and manages every tenant.
+* A **paper** follower has a name and a balance and no API keys. It is copied to exactly like a real follower — same sizing, same stops, same reconciler — but places nothing at the exchange, and it never alerts to Telegram. Use it to watch the engine against live master flow with no money at risk. A paper account can never be a master.
 
 ---
 
@@ -37,7 +38,7 @@ A trader works on a **master** account; every **follower** account linked to tha
 | **Cancels** | Its copy is cancelled (found by an id tied to the master's order). |
 | **Limit fills** | The follower's copy gets **5 seconds** to fill at the same price, then the rest goes at market. A *partial* master fill keeps the copy waiting at his price. |
 | **Closes / reduces** | Closed to its share of what the master still holds — a small trim never wipes out a small follower. |
-| **Stop-loss / take-profit** | Its own copy, placed **50 points beyond** the master's (higher for a trigger above the price, lower for one below), so the master always exits first. *(Temporary desk rule, 24 Nov 2026.)* |
+| **Stop-loss / take-profit** | Its own copy, placed **beyond** the master's on the side away from the price, so the master always exits first. Each follower sits a rung further out: follower 1 at one offset, follower 2 at two (**50 and 100 points** by default), so two followers of one master never share a stop price. *(Temporary desk rule, 24 Nov 2026; the ladder since 26 Nov.)* |
 
 If a follower **missed an entry**, it is recovered only while the master's entry is under **3 minutes** old; older than that it is not bought late at a new price — a *Left out of sync* alert says so instead.
 
@@ -76,18 +77,24 @@ Each owner's alerts go to their own Telegram chat (`TELEGRAM_CHAT_ROUTES`), one 
 | 🛑 Stopped retrying | an order was placed three times and vanished each time | **yes** |
 | High slippage / No liquidity | a follower filled far from the master's price (>2% and ≥ $5), or the book was empty | check the fill |
 
-A daily comparison report (master vs follower fills, read from the exchange) is posted at **23:45 IST**.
+A daily comparison report (master vs follower fills, read from the exchange) is posted at **23:45 IST** — **one message per master**, labelled with the desk's name. Two masters on one login get two reports; grading them together compared one desk's followers against the other's orders.
+
+A **paper** account never alerts to Telegram. It still appears in the daily report, where it can be looked at deliberately.
 
 ---
 
 ## Dashboard
 
-* **Positions** — every group: master on top, followers below, balances and P&L (realised + unrealised, at the price you can actually trade). A yellow *no SYMBOL* chip means a follower lacks a leg its master holds.
-* **Accounts** — add accounts, set sizing mode / allocated balance / max position, pause, resume, promote to master, test the connection.
-* **Trades Log** — every master trade and what each follower did with it.
-* **Comparison** — master and follower fills for an IST day, matched order by order from the exchange's own fill tape; CSV / HTML / Telegram exports.
-* **Alerts** — the in-app alert feed.
+* **Positions** — every group: master on top, followers below, numbered `FOLLOWER 1` / `FOLLOWER 2` badges (the badge is the stop-ladder rung), balances and P&L (realised + unrealised, at the price you can actually trade). A yellow *no SYMBOL* chip means a follower lacks a leg its master holds.
+* **Accounts** — add accounts (real or paper), set sizing mode / allocated balance / max position, pause, resume, promote to master, test the connection.
+* **Alerts** — the in-app alert feed. This is the only place the **silent** alerts appear: `position_mismatch` is deliberately never sent to Telegram.
 * **Trader's Guide** — the plain-language manual for traders.
+
+Still built and still reachable, just not in the menu since 30 Nov 2026 — over twenty hours they drew 6 and 1 visits against 84,488 for Positions:
+
+* `/trades` — **Trades Log**, every master trade and what each follower did with it.
+* `/comparison` — **Comparison**, the live version of the daily report, which Telegram now pushes at 23:45 anyway.
+* `/admin/*` — the older admin pages. Signing in as an admin lands on `/positions` like everyone else.
 
 There is one menu for everyone. An admin sees every tenant's accounts on the same pages (grouped by owner, with an account switcher in the header) and can manage all of them.
 
@@ -101,7 +108,7 @@ Times on the dashboard are shown in the **viewer's** time zone; Delta shows IST 
 | File | Role |
 |---|---|
 | [core/trade_listener.py](backend/app/core/trade_listener.py) | Master WebSocket handler; turns order updates into events. `ListenerManager` runs one per master. |
-| [core/copy_engine.py](backend/app/core/copy_engine.py) | Consumes events; copies fills, resting orders, edits, cancels and stops; the 10s position reconciler and protection sync. |
+| [core/copy_engine.py](backend/app/core/copy_engine.py) | Consumes events; copies fills, resting orders, edits, cancels and stops; the 10s position reconciler (`_reconcile_positions` + `_reconcile_follower_holdings` + `_reconcile_master_holdings`) and protection sync. |
 | [core/leg_locks.py](backend/app/core/leg_locks.py) | One lock per (master, symbol) so two actions never size off the same stale position. |
 | [core/risk_engine.py](backend/app/core/risk_engine.py) | Follower sizing (the four modes, fail-closed). |
 | [core/order_executor.py](backend/app/core/order_executor.py) | Places a follower's market copy: limit at the master's price, then market. |
@@ -109,6 +116,8 @@ Times on the dashboard are shown in the **viewer's** time zone; Delta shows IST 
 | [core/position_monitor.py](backend/app/core/position_monitor.py) | Per-update position checks and the orphan alert. |
 | [core/fill_compare.py](backend/app/core/fill_compare.py), [core/daily_report.py](backend/app/core/daily_report.py) | Exchange-truth comparison and the daily report. |
 | [services/delta_client.py](backend/app/services/delta_client.py) | Signed Delta REST/WS client. |
+| [services/paper_client.py](backend/app/services/paper_client.py) | Same method surface as `DeltaClient`, backed by two Supabase tables. Fills at the mark, rests limits and stops, clamps reduce-only — and places nothing at the exchange. Never a master. |
+| [services/client_factory.py](backend/app/services/client_factory.py) | `client_for(account)` — the one place that decides real or paper. Only four files may name `DeltaClient`; a test enforces it. |
 | [services/telegram_client.py](backend/app/services/telegram_client.py) | Alert wording, routing per owner, de-duplication. |
 | [api/](backend/app/api) | REST API: accounts, positions, trades, alerts, comparison, auth, admin. |
 
@@ -127,7 +136,9 @@ python backend/tests/run_all.py split leg    # only files whose name matches
 cd backend && python tests/test_end_to_end.py   # one file — run from backend/, like the runner does
 ```
 
-Most files replay a real incident (dated in the file's docstring) and are first shown to fail on the code before the fix.
+**69 files** as of 1 Dec 2026. Most replay a real incident (dated in the file's docstring) and are first shown to fail on the code before the fix.
+
+Several test the **seam** rather than either side of it, which is where the costly bugs have actually been: `test_paper_contract.py` binds every call the engine makes against both `DeltaClient` and `PaperClient` (a paper method with an invented signature once left two accounts holding positions with no stop-loss all session), `test_paper_wiring.py` pins which files may construct a client, and `test_reconcile_unbound.py` reads CPython's own bytecode for locals it cannot prove are bound.
 
 ---
 
@@ -157,10 +168,10 @@ ADMIN_MAGIC_CODE=...  ADMIN_EMAIL=...  ADMIN_PASSWORD=...
 TELEGRAM_BOT_TOKEN=...  TELEGRAM_CHAT_ID=...  TELEGRAM_CHAT_ROUTES={"<owner-id>": "<chat-id>"}
 DAILY_REPORT_ENABLED=true            # 23:45 IST by default
 ```
-Tuning knobs (all optional): `FRESH_ENTRY_SEC` (180), `RECON_SIZE_TOLERANCE_PCT` (5), `TRIM_SETTLE_SEC` (10), `STALE_ORPHAN_SEC` (60), `STUCK_AFTER_SEC` (60), `ORDER_CONFIRM_SETTLE_SEC` (3), `SLIPPAGE_ALERT_PCT` (0.02), `SLIPPAGE_ALERT_MIN_USD` (5).
+Tuning knobs (all optional): `FRESH_ENTRY_SEC` (180), `RECON_SIZE_TOLERANCE_PCT` (5), `TRIM_SETTLE_SEC` (10), `STALE_ORPHAN_SEC` (60), `STUCK_AFTER_SEC` (60), `ORDER_CONFIRM_SETTLE_SEC` (3), `SLIPPAGE_ALERT_PCT` (0.02), `SLIPPAGE_ALERT_MIN_USD` (5), `RECONCILE_ALERT_MIN_AGE_SEC` (10 — how long the live mirror gets before the 30s sweep may call it a failure).
 
 ### Database
-Run `backend/database/supabase_schema.sql`, then the migrations in `backend/database/migrations/` in order (`001` … `007`). Bootstrap the first admin by hand: `update profiles set role='admin' where email='you@domain';`
+Run `backend/database/supabase_schema.sql`, then the migrations in `backend/database/migrations/` in order (`001` … `008`; `008` adds paper accounts — nullable keys, the `paper` environment, `paper_orders` and `paper_positions`). Bootstrap the first admin by hand: `update profiles set role='admin' where email='you@domain';`
 
 ### Setup notes
 * Each account's Delta API key needs **Trading + Read**; whitelist the server's IP.
