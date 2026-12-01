@@ -69,6 +69,15 @@ The listener marks a master order **filled** (Redis `masterfilled:<id>`, 24h) on
 
 ## 4. Copy paths (`core/copy_engine.py`)
 
+**The mirror path is four functions** (1 Dec 2026): `_mirror_place` prepares the
+event and loops followers; `_mirror_place_one` does one follower's copy;
+`_mirror_bracket_leg` mirrors a position-attached SL/TP; `_size_entry_leg`
+decides how many lots an entry opens. It was one 1,098-line function holding 94
+locals, with 8 names exempted from the unbound-local guard; every piece is now
+under CPython's 64-local tracking limit and **one** exemption remains across the
+whole path. Inside `_mirror_place_one`, `return` means "next follower".
+
+
 ### 4.1 Market fills — `process_fill`
 1. **Stale entry guard:** an entry event older than `FRESH_ENTRY_SEC` (180s) is dropped.
 2. **Claim** (`_claim_master_fill`): read the `trades` row for the order id. None → insert (`quantity = filled so far`). Exists with `quantity < filled so far` → conditional update `quantity: old → new`; only the winner of a race proceeds, with `copied_before = old`. Otherwise skip (a repeat or a late piece).
