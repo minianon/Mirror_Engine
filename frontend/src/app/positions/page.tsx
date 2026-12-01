@@ -1,4 +1,5 @@
 'use client';
+import { positionCashflow } from '@/components/positions/AccountPositionCard';
 import React, { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { usePositions } from '@/hooks/usePositions';
@@ -180,7 +181,9 @@ export default function PositionsPage() {
                 const bal = accs.reduce((s: number, a: any) => s + Number(a.balance || 0), 0);
 
                 const real = accs.reduce((s: number, a: any) => s + Number(a.realized_pnl_today || 0), 0);
-                const cash = accs.reduce((s: number, a: any) => s + Number(a.cashflow_today || 0), 0);
+                // The legs, same as every other scope -- see PositionGroup.
+                const cash = legs.reduce((s: number, p: any) => s + positionCashflow(p), 0);
+                const fees = accs.reduce((s: number, a: any) => s + Number(a.fees_today || 0), 0);
                 const day = real + unreal;
                 return (
                   <OwnerSection key={o.ownerId} email={o.email}
@@ -195,6 +198,8 @@ export default function PositionsPage() {
                         tone: real > 0 ? 'pos' : real < 0 ? 'neg' : 'flat' },
                       { label: 'Total cashflow', value: signed(cash),
                         tone: cash > 0 ? 'pos' : cash < 0 ? 'neg' : 'flat' },
+                      { label: 'Total fees', value: signed(fees),
+                        tone: fees < 0 ? 'neg' : 'flat' },
                       { label: 'Total unreal.', value: legs.length ? signed(unreal) : '—',
                         tone: unreal > 0 ? 'pos' : unreal < 0 ? 'neg' : 'flat' },
                       { label: 'Total today', value: signed(day), tone: day > 0 ? 'pos' : day < 0 ? 'neg' : 'flat' },

@@ -226,6 +226,24 @@ export function AccountPositionCard({ acc, compact = false }: { acc: any; compac
   );
 }
 
+// Premium in or out on one open leg: Delta's own figure where it has one,
+// else the entry premium carrying the SIGN OF THE POSITION -- a short sold
+// the premium, so cash came in (+); a long paid it (-).
+//
+// Exported because the account, group and owner rows total this column. A
+// roll-up that recomputed it its own way would drift from the rows beneath it
+// the first time Delta sent a realized_cashflow that disagreed with entry x
+// size, and a total that does not match its rows reads as a bug whichever
+// number happens to be right.
+export function positionCashflow(p: any): number {
+  const direct = num(p.realized_cashflow) ?? num(p.cashflow);
+  if (direct != null) return direct;
+  const size = num(p.size) ?? num(p.quantity) ?? 0;
+  const cv = num(p.product?.contract_value) ?? 0.001;
+  const entry = num(p.entry_price);
+  return entry != null ? -(size * cv * entry) : 0;
+}
+
 // Mark-to-market P&L for one open leg (size × contract_value × (mark − entry)),
 // falling back to Delta's own unrealized_pnl when no mark is available.
 function positionPnl(p: any): number {
@@ -336,7 +354,8 @@ function DeltaPositionsTab({ positions, stopOrders, accountId, accountName }: { 
             const entryCost = entry != null ? Math.abs(size) * cv * entry : null;
             const pnlPct = entryCost && entryCost !== 0 ? (pnl / entryCost) * 100 : null;
             const margin = num(p.margin);
-            const cashflow = num(p.realized_cashflow) ?? (entry != null ? -(size * cv * entry) : null);
+            const cashflow = num(p.realized_cashflow) ?? num(p.cashflow)
+              ?? (entry != null ? -(size * cv * entry) : null);
             const st = stopBySym[p.product_symbol] || { tp: null, sl: null };
             return (
               <tr key={p.product_id ?? p.product_symbol ?? i} className={ROW}>

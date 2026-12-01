@@ -2,7 +2,7 @@
 import React, { useState } from 'react';
 import { followerRungs } from '@/context/AccountScopeContext';
 import { ChevronDown, Crown, AlertTriangle } from 'lucide-react';
-import { AccountPositionCard } from './AccountPositionCard';
+import { positionCashflow, AccountPositionCard } from './AccountPositionCard';
 import { useAccountLiveView } from '@/hooks/usePositions';
 
 /**
@@ -57,16 +57,18 @@ const MAX_MISSING = 3;
 // was simply off the right edge, and `shrink-0` is what made it impossible for
 // the row to do anything about it. basis-0 + flex-1 + min-w-0 divides the real
 // width four ways instead, so the row fits every phone rather than one.
-// FIVE figures now, and five do not fit across a phone in one row: at 375px
-// that is ~62px each, against ~68px for a number like 17,210.95. So on a phone
-// they WRAP, three and two, each a third of the width — which is roomier than
-// the four-across it replaces. From sm: up it is one row of fixed columns, so
-// they still line up down the page however long each number is.
-const PCOL_BASE = 'min-w-0 sm:w-[6.75rem] sm:flex-none text-right';
+// SIX figures now, and the single row is held back to lg: rather than sm:.
+// Six fixed 6.75rem columns plus their gaps need ~918px beside the account
+// name; five needed ~786px. Both are more than the 640px at which sm: used to
+// unwrap them, so the row has in fact been overflowing on every tablet-width
+// screen since the fourth figure was added — measured, not guessed. Below
+// lg: they WRAP three to a line, which at six is two even rows.
+const PCOL_BASE = 'min-w-0 lg:w-[6.75rem] lg:flex-none text-right';
 export const PCOL = {
   balance: PCOL_BASE,
   realised: PCOL_BASE,
   cashflow: PCOL_BASE,
+  fees: PCOL_BASE,
   unreal: PCOL_BASE,
   today: PCOL_BASE,
 };
@@ -111,6 +113,10 @@ function AccountRow({ acc, legs, missing, isMaster, defaultOpen, rung = null }: 
           symbol: p.product_symbol,
           side: size >= 0 ? 'long' : 'short',
           unrealized_pnl: pnl,
+          // Carried through the slim shape because the row totals it. Left
+          // out, the account's cashflow read 0 whenever the live view was the
+          // fresher source -- which is most of the time.
+          realized_cashflow: positionCashflow(p),
         };
       });
   }, [open, live]);
@@ -128,8 +134,18 @@ function AccountRow({ acc, legs, missing, isMaster, defaultOpen, rung = null }: 
   // "right". Summing what is displayed makes the identity true by
   // construction, and makes today's figure as live as the mark it is based on.
   const realised = Number(acc.realized_pnl_today || 0);
-  // Gross trading P&L for the same cycle, before commission and funding.
-  const cashflow = Number(acc.cashflow_today || 0);
+  // CASHFLOW IS THE OPEN LEGS, not the wallet ledger. Delta uses the one word
+  // for two different quantities: on a POSITION it is premium in or out, and
+  // in the WALLET LEDGER it is the realised P&L credited when a trade closes.
+  // The table below this row already shows the first, per leg; totalling the
+  // second here put a number on the account row with no relationship to the
+  // rows under it (on 2026-12-01, +286.95 over legs summing to +4.12). It is
+  // the position sense everywhere now -- the same sense Option_Scope's live
+  // tab totals, and the one Delta's own position payload means.
+  const cashflow = shown.reduce((s: number, p: any) => s + positionCashflow(p), 0);
+  // What the cycle's trading cost: commission and funding, summed as
+  // themselves by the backend. NOT gross minus net -- see migration 010.
+  const fees = Number(acc.fees_today || 0);
   const today = realised + unreal;
 
   return (
@@ -188,7 +204,7 @@ function AccountRow({ acc, legs, missing, isMaster, defaultOpen, rung = null }: 
 
         {/* Three figures do not fit beside a name on a phone, so there they
             take a line of their own rather than crushing it. */}
-        <span className="basis-full sm:basis-auto ml-auto sm:ml-0 w-full sm:w-auto sm:shrink-0 grid grid-cols-3 gap-x-2 gap-y-2 sm:flex sm:flex-nowrap sm:items-center sm:justify-end sm:gap-6 pl-0">
+        <span className="basis-full lg:basis-auto ml-auto lg:ml-0 w-full lg:w-auto lg:shrink-0 grid grid-cols-3 gap-x-2 gap-y-2 lg:flex lg:flex-nowrap lg:items-center lg:justify-end lg:gap-6 pl-0">
           <span className={PCOL.balance}>
             {/* On the number itself, always. A single header at the top of
                 the page stops explaining anything once the tables are open —
@@ -207,6 +223,12 @@ function AccountRow({ acc, legs, missing, isMaster, defaultOpen, rung = null }: 
           <span className={PCOL.cashflow}>
             <span className="block text-[8.5px] uppercase tracking-wider text-text-muted/70 leading-none mb-0.5">Cashflow</span>
             <span className={`text-[12.5px] font-mono ${pnlClass(cashflow)}`}>{signed(cashflow)}</span>
+          </span>
+          <span className={PCOL.fees}>
+            <span className="block text-[8.5px] uppercase tracking-wider text-text-muted/70 leading-none mb-0.5">Fees</span>
+            {/* A cost, so it is never dressed as a gain: paid reads red, and
+                an account that paid nothing reads muted rather than green. */}
+            <span className={`text-[12.5px] font-mono ${fees < 0 ? 'text-rose-400' : 'text-text-muted'}`}>{signed(fees)}</span>
           </span>
           <span className={PCOL.unreal}>
             <span className="block text-[8.5px] uppercase tracking-wider text-text-muted/70 leading-none mb-0.5">Unreal.</span>
@@ -256,7 +278,8 @@ export function PositionGroup({ group, positions, showOwner = false, defaultOpen
   const groupUnreal = groupLegs.reduce((s, p) => s + Number(p.unrealized_pnl || 0), 0);
   // Same identity at group level, for the same reason.
   const groupRealised = members.reduce((s, a) => s + Number(a.realized_pnl_today || 0), 0);
-  const groupCashflow = members.reduce((s, a) => s + Number(a.cashflow_today || 0), 0);
+  const groupCashflow = groupLegs.reduce((s, p) => s + positionCashflow(p), 0);
+  const groupFees = members.reduce((s, a) => s + Number(a.fees_today || 0), 0);
   const groupToday = groupRealised + groupUnreal;
   const groupBalance = members.reduce((s, a) => s + Number(a.balance || 0), 0);
 
@@ -300,31 +323,35 @@ export function PositionGroup({ group, positions, showOwner = false, defaultOpen
           </div>
         </div>
 
-        <div className="basis-full sm:basis-auto w-full sm:w-auto sm:shrink-0 grid grid-cols-3 gap-x-2 gap-y-2 sm:flex sm:flex-nowrap sm:items-center sm:justify-end sm:gap-6 pl-0">
+        <div className="basis-full lg:basis-auto w-full lg:w-auto lg:shrink-0 grid grid-cols-3 gap-x-2 gap-y-2 lg:flex lg:flex-nowrap lg:items-center lg:justify-end lg:gap-6 pl-0">
           {/* The page labels the COLUMNS once, above. This labels the SCOPE,
               which is a different thing and the one that was missing: expanded,
               these totals sat directly on top of the master's own pair with
               nothing to say which was which. */}
           <div className={PCOL.balance}>
-            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight sm:leading-none mb-0.5 sm:whitespace-nowrap">Group balance</div>
+            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight lg:leading-none mb-0.5 lg:whitespace-nowrap">Group balance</div>
             <div className="text-[13px] font-mono font-bold text-text-primary">{money(groupBalance)}</div>
           </div>
           <div className={PCOL.realised}>
-            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight sm:leading-none mb-0.5 sm:whitespace-nowrap">Group realised</div>
+            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight lg:leading-none mb-0.5 lg:whitespace-nowrap">Group realised</div>
             <div className={`text-[13px] font-mono font-bold ${pnlClass(groupRealised)}`}>{signed(groupRealised)}</div>
           </div>
           <div className={PCOL.cashflow}>
-            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight sm:leading-none mb-0.5 sm:whitespace-nowrap">Group cashflow</div>
+            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight lg:leading-none mb-0.5 lg:whitespace-nowrap">Group cashflow</div>
             <div className={`text-[13px] font-mono font-bold ${pnlClass(groupCashflow)}`}>{signed(groupCashflow)}</div>
           </div>
+          <div className={PCOL.fees}>
+            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight lg:leading-none mb-0.5 lg:whitespace-nowrap">Group fees</div>
+            <div className={`text-[13px] font-mono font-bold ${groupFees < 0 ? 'text-rose-400' : 'text-text-muted'}`}>{signed(groupFees)}</div>
+          </div>
           <div className={PCOL.unreal}>
-            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight sm:leading-none mb-0.5 sm:whitespace-nowrap">Group unreal.</div>
+            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight lg:leading-none mb-0.5 lg:whitespace-nowrap">Group unreal.</div>
             <div className={`text-[13px] font-mono font-bold ${pnlClass(groupUnreal)}`}>
               {groupLegs.length ? signed(groupUnreal) : '—'}
             </div>
           </div>
           <div className={PCOL.today}>
-            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight sm:leading-none mb-0.5 sm:whitespace-nowrap">Group today</div>
+            <div className="text-[8px] uppercase tracking-wider text-text-muted/70 leading-tight lg:leading-none mb-0.5 lg:whitespace-nowrap">Group today</div>
             <div className={`text-[13px] font-mono font-bold ${pnlClass(groupToday)}`}>{signed(groupToday)}</div>
           </div>
         </div>

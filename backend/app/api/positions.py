@@ -47,8 +47,8 @@ def _pnl_cycle_start(now_utc: datetime | None = None) -> datetime:
 _REALIZED_PNL_TYPES = {"cashflow", "settlement", "commission", "funding", "pnl"}
 
 
-async def _realized_pnl_today(client: ExchangeClient) -> tuple[float, float]:
-    """Realised P&L booked this EXPIRY CYCLE, as (net, gross cashflow).
+async def _realized_pnl_today(client: ExchangeClient) -> tuple[float, float, float]:
+    """Realised P&L booked this EXPIRY CYCLE, as (net, gross cashflow, fees).
 
     The window runs from the last 12:00 UTC expiry to now — see
     _pnl_cycle_start for why that, and not an IST calendar day.
@@ -58,15 +58,25 @@ async def _realized_pnl_today(client: ExchangeClient) -> tuple[float, float]:
     it. `gross` is the `cashflow` entries alone: what the closes made before
     commission and funding.
 
-    Both come from the SAME pass over the SAME ledger read, so the difference
-    between them is exactly the day's cost of trading. Deriving one from the
-    other later, from two readings taken at different moments, would make a
-    figure that should only move when a trade closes jitter on every refresh.
+    `fees` is commission and funding summed DIRECTLY, not `gross - net`.
+    That subtraction is only the fees when every counted entry is either a
+    close or a fee, and it is not: an account whose P&L came from SETTLEMENT
+    (options expiring, nothing closed) has a gross of 0 against a positive
+    net, and the difference then reads as a fee GAIN. On 2026-12-01 the
+    `Tushar` account was exactly that shape -- +36.28 realised, 0 cashflow --
+    and the derived figure would have shown +36.28 of "fees". Summing the
+    commission and funding entries themselves cannot produce that.
+
+    All three come from the SAME pass over the SAME ledger read. Deriving one
+    from the other later, from two readings taken at different moments, would
+    make a figure that should only move when a trade closes jitter on every
+    refresh.
     """
     start_utc = _pnl_cycle_start()
     start_us = int(start_utc.timestamp() * 1_000_000)
     total = 0.0
     cashflow = 0.0
+    fees = 0.0
     try:
         txns = await client.get_wallet_transactions(start_time_us=start_us)
         for tx in txns:
@@ -96,9 +106,14 @@ async def _realized_pnl_today(client: ExchangeClient) -> tuple[float, float]:
             # between gross and net stop meaning "what the day cost".
             if ttype == "cashflow":
                 cashflow += amt
+            # What the cycle's trading COST, counted as itself. Commission is
+            # negative; funding may be either way round, and is a carry cost
+            # in the same sense, so the pair is what "fees" means on screen.
+            elif ttype in ("commission", "funding"):
+                fees += amt
     except Exception as e:
         logger.warning(f"Could not fetch realized PnL: {e}")
-    return total, cashflow
+    return total, cashflow, fees
 
 
 def _num(v):
@@ -201,6 +216,19 @@ def _format_live_position(account_id: str, account_name: str, pos: dict) -> dict
         "entry_price": entry_price,
         "current_price": current_price,
         "unrealized_pnl": unrealized_pnl,
+        # Premium in or out on this leg: Delta's own figure where it has one,
+        # else entry premium with the SIGN OF THE POSITION -- short (negative
+        # size) sold the premium, so cash came IN. Served here as well as on
+        # the live view because the dashboard totals cashflow per account,
+        # group and owner off this list, and a total that cannot see the same
+        # number as the row under it is how the two stop agreeing.
+        "realized_cashflow": (
+            float(pos.get("realized_cashflow"))
+            if pos.get("realized_cashflow") is not None
+            else (float(pos.get("cashflow"))
+                  if pos.get("cashflow") is not None
+                  else -(raw_size * multiplier * entry_price))
+        ),
         "sl_price": sl_price,
         "tp_price": tp_price,
         "sync_status": "synced",
@@ -502,7 +530,7 @@ async def _sync_accounts(accounts: list) -> list:
 
                 # Add realized PnL booked today (closed trades) so the figure
                 # survives closing positions — "today's PnL" = realized + unrealized.
-                realized_today, cashflow_today = await _realized_pnl_today(client)
+                realized_today, cashflow_today, fees_today = await _realized_pnl_today(client)
                 today_pnl += realized_today
 
                 # Both halves, written by the same pass. The screen used to
@@ -517,6 +545,7 @@ async def _sync_accounts(accounts: list) -> list:
                         "today_pnl": round(today_pnl, 2),
                         "realized_pnl_today": round(realized_today, 2),
                         "cashflow_today": round(cashflow_today, 2),
+                        "fees_today": round(fees_today, 2),
                     }).eq("id", acc["id"]).execute()
                 except Exception as col_err:
                     # realized_pnl_today arrives with migration 007. If the code
@@ -525,15 +554,15 @@ async def _sync_accounts(accounts: list) -> list:
                     # sync down with it — today_pnl would stop updating and the
                     # dashboard would quietly freeze. Deployment order is not
                     # worth an outage, so fall back to the old shape.
-                    # These columns arrive with migrations 007 and 009. Deployed
+                    # These columns arrive with migrations 007, 009 and 010. Deployed
                     # before either is run, this write would fail on the unknown
                     # column and take the whole position sync down with it —
                     # today_pnl would stop updating and the dashboard would
                     # quietly freeze. Deployment order is not worth an outage,
                     # so step back one shape at a time.
                     logger.warning(
-                        "cashflow_today/realized_pnl_today not written for %s (%s); "
-                        "run migrations 007 and 009.",
+                        "cashflow_today/fees_today/realized_pnl_today not written "
+                        "for %s (%s); run migrations 007, 009 and 010.",
                         acc.get("name"), col_err)
                     try:
                         db.table("accounts").update({

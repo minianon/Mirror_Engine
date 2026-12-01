@@ -174,6 +174,11 @@ class AccountResponse(BaseModel):
     # the day's trading. Declared here because response_model silently drops
     # anything it does not know about.
     cashflow_today: float = 0.0
+    # What the same cycle's trading COST: commission and funding, summed from
+    # the ledger as themselves rather than derived as gross minus net. The
+    # derivation is only the fees when every counted entry is a close or a
+    # fee, and settlement is neither -- see _realized_pnl_today.
+    fees_today: float = 0.0
     created_at: datetime
     updated_at: datetime
     # Who owns this account. Declared here because response_model silently drops

@@ -108,7 +108,7 @@ def test_gross_and_net_come_from_one_pass():
         tx("cashflow", 213.06, "2026-12-01T02:00:00"),
         tx("commission", -41.20, "2026-12-01T02:00:01"),
     ])
-    net, gross = run(P._realized_pnl_today(c))
+    net, gross, fees = run(P._realized_pnl_today(c))
     check("net has the fees taken out", round(net, 2), 171.86)
     check("gross is the closes alone", round(gross, 2), 213.06)
     check("the gap is what trading cost", round(gross - net, 2), 41.20)
@@ -125,7 +125,7 @@ def test_gross_is_cashflow_only():
         tx("funding", -5.0, "2026-12-01T02:00:02"),
         tx("commission", -10.0, "2026-12-01T02:00:03"),
     ])
-    net, gross = run(P._realized_pnl_today(c))
+    net, gross, fees = run(P._realized_pnl_today(c))
     check("net counts all four", round(net, 2), 135.0)
     check("gross counts only the cashflow", round(gross, 2), 100.0)
 
@@ -148,7 +148,7 @@ def test_other_assets_and_deposits_are_excluded():
         tx("deposit", 5000.0, "2026-12-01T02:00:02"),
         tx("withdrawal", -500.0, "2026-12-01T02:00:03"),
     ])
-    net, gross = run(P._realized_pnl_today(c))
+    net, gross, fees = run(P._realized_pnl_today(c))
     check("a BTC-denominated entry is ignored", round(gross, 2), 100.0)
     check("and so is money moving in or out", round(net, 2), 100.0)
 
@@ -160,7 +160,35 @@ def test_an_unreadable_ledger_is_zero_not_a_crash():
         async def get_wallet_transactions(self, **_k):
             raise RuntimeError("delta unreachable")
 
-    check("both halves zero", run(P._realized_pnl_today(Dead())), (0.0, 0.0))
+    check("all three zero", run(P._realized_pnl_today(Dead())), (0.0, 0.0, 0.0))
+
+
+def test_fees_are_summed_not_derived():
+    print("\n8. fees are commission and funding, counted as themselves")
+    c = Client([
+        tx("cashflow", 213.06, "2026-12-01T02:00:00"),
+        tx("commission", -41.20, "2026-12-01T02:00:01"),
+        tx("funding", -2.50, "2026-12-01T02:00:02"),
+    ])
+    net, gross, fees = run(P._realized_pnl_today(c))
+    check("fees are the commission and the funding", round(fees, 2), -43.70)
+    check("net still counts everything", round(net, 2), 169.36)
+    check("gross is still the closes alone", round(gross, 2), 213.06)
+
+
+def test_a_settlement_only_account_reports_no_fees():
+    """THE TUSHAR CASE, 2026-12-01. The account booked +36.28 of realised with
+    NOTHING closed -- the options expired and settled. gross is 0, so the old
+    `gross - net` would have reported +36.28 of "fees", a cost shown as a gain
+    on an account that had paid nothing."""
+    print("\n9. settlement without a close is not a fee")
+    c = Client([tx("settlement", 36.28, "2026-12-01T02:00:00")])
+    net, gross, fees = run(P._realized_pnl_today(c))
+    check("realised is the settlement", round(net, 2), 36.28)
+    check("nothing closed, so gross is zero", round(gross, 2), 0.0)
+    check("and no fee was paid", round(fees, 2), 0.0)
+    check_true("the OLD derivation would have invented one",
+               round(gross - net, 2) == -36.28)
 
 
 if __name__ == "__main__":
@@ -170,7 +198,9 @@ if __name__ == "__main__":
               test_gross_is_cashflow_only,
               test_it_asks_the_exchange_for_the_cycle,
               test_other_assets_and_deposits_are_excluded,
-              test_an_unreadable_ledger_is_zero_not_a_crash):
+              test_an_unreadable_ledger_is_zero_not_a_crash,
+              test_fees_are_summed_not_derived,
+              test_a_settlement_only_account_reports_no_fees):
         t()
     print("\n" + ("ALL PASS" if not FAILURES
                   else "FAILURES: %d  %s" % (len(FAILURES), FAILURES)))
