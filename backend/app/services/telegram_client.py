@@ -312,6 +312,22 @@ def _dedupe(key: str, window: float) -> bool:
     return True
 
 
+# A hold that has run this long is no longer "settles in a moment".
+LONG_HOLD_SEC = 15 * 60.0
+
+
+def _duration(seconds: float) -> str:
+    """Seconds are unreadable past a minute or two. 4440 is not a duration."""
+    s = int(max(0, seconds))
+    if s < 90:
+        return f"{s}s"
+    m, sec = divmod(s, 60)
+    if m < 60:
+        return f"{m}m" if sec < 10 else f"{m}m {sec}s"
+    h, m = divmod(m, 60)
+    return f"{h}h" if m == 0 else f"{h}h {m}m"
+
+
 async def _should_send(key: str, window: float) -> bool:
     """Redis-backed `_dedupe`. SET NX EX is atomic, so concurrent reconcile passes
     can't both slip an alert through, and the window outlives a reload."""
@@ -676,7 +692,7 @@ async def notify_mismatch_cleared(account: str, symbol: str, kind: str) -> None:
 
 
 async def notify_holding(account: str, symbol: str, held, target,
-                         master=None, seconds: float = 0) -> None:
+                         master=None, seconds: float = 0, detail: str = "") -> None:
     """A leg the reconciler is deliberately leaving alone.
 
     When the master is working an order that reduces his own position, the
@@ -699,9 +715,20 @@ async def notify_holding(account: str, symbol: str, held, target,
     """
     if not telegram_enabled():
         return
-    # One per (account, symbol) per window. The hold is re-detected every 10s
-    # and can last minutes — on 2026-09-21 roughly eleven of them.
-    if not await _should_send(f"holding:{account}:{symbol}", STUCK_ALERT_WINDOW):
+    # ONCE PER EPISODE, like every other alert here — not once per window.
+    #
+    # This used to re-send every STUCK_ALERT_WINDOW (30 min) for as long as the
+    # hold lasted, because the throttle was never released and a long window
+    # would have silenced the NEXT genuine episode for a week. On 2026-12-01 JD
+    # algo3 sat held on C-BTC-62800-011226 for over an hour and the desk got a
+    # reminder every half hour, which reads like a loop and costs the channel
+    # the attention it needs for things that are actually wrong.
+    #
+    # The throttle is now released when the episode ends (the reconciler's
+    # "anything that settled stops being tracked" sweep), exactly as the
+    # mismatch alert's is, so one hold is one message and a LATER hold on the
+    # same leg speaks again.
+    if not await _should_send(f"holding:{account}:{symbol}", ONCE_WINDOW):
         return
 
     lines = [
@@ -709,10 +736,22 @@ async def notify_holding(account: str, symbol: str, held, target,
         f"<code>{symbol}</code>",
         f"Holds {_num(held)}, target is {_num(target)}"
         + (f" (master {_num(master)})" if master is not None else ""),
+    ]
+    if detail:
+        # WHY it is stuck, not just that it is. Without this the message says
+        # "we are waiting" and never says what for — and the usual reason is
+        # that the follower's own copy is queued BEHIND the master's at the
+        # same price, which is the one fact that tells you whether to step in.
+        lines.append(f"<i>{detail}</i>")
+    lines += [
         "<i>the master is closing this leg himself. Trimming now would fill at a "
         "different price than his — so we wait for his order to fill or cancel, "
         "and it settles in one step.</i>",
-        f"<i>waiting {int(seconds)}s — no action needed</i>",
+        # "No action needed" is true of a gap that settles in seconds and a lie
+        # about one that has run for an hour at several times the master's size.
+        (f"<i>waiting {_duration(seconds)} — no action needed</i>"
+         if seconds < LONG_HOLD_SEC else
+         f"<i>waiting {_duration(seconds)} — longer than usual, worth a look</i>"),
     ]
     await send_message(NEWLINE.join(lines), account=account)
 

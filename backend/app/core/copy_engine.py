@@ -2117,6 +2117,77 @@ class CopyEngine:
             why="a resting order the follower was missing — "
                 "recovered by the 30s order sweep"))
 
+    async def _hold_reason(self, master_row, follower, symbol: str) -> str:
+        """One line saying WHY a held leg has not settled yet.
+
+        The hold alert said "we are waiting" and never what for. The usual
+        answer is the one thing that decides whether a human should step in:
+        the follower's own copy is queued BEHIND the master's at the same
+        price, so his fills and its does not.
+
+        2026-12-01, JD algo3 on C-BTC-62800-011226, held for over an hour:
+
+            master   3300 @ 2.2  ->  2049 filled
+            follower 3293 @ 2.2  ->     0 filled
+
+        Same price, same side, his order placed first. The follower carried
+        2.6x the master's exposure for seventy-four minutes and the message
+        never said so.
+
+        Best effort: this runs once per episode now, so it costs two reads per
+        held leg, and an unreadable book simply returns "" and the alert goes
+        out as it did before. Never let a cosmetic line stop an alert.
+        """
+        def _fill(orders):
+            for o in orders or []:
+                if (o.get("product_symbol") or o.get("symbol")) != symbol:
+                    continue
+                if o.get("stop_order_type") or o.get("stop_price"):
+                    continue          # protection, not the exit in flight
+                try:
+                    sz = float(o.get("size") or 0)
+                    unf = float(o.get("unfilled_size") if o.get("unfilled_size")
+                                is not None else sz)
+                except (TypeError, ValueError):
+                    continue
+                if sz > 0:
+                    return sz - unf, sz, o.get("limit_price")
+            return None
+
+        async def _book(client):
+            if client is None:
+                return None
+            seen, out = set(), []
+            for st in ("open", "pending"):
+                try:
+                    for o in await client.get_open_orders(state=st):
+                        if o.get("id") in seen:
+                            continue
+                        seen.add(o.get("id"))
+                        out.append(o)
+                except Exception:
+                    pass
+            return out
+
+        try:
+            m = _fill(await _book(self._get_master_client(master_row)))
+            f = _fill(await _book(await self._get_follower_client(follower)))
+        except Exception as e:
+            logger.debug("hold reason unavailable for %s: %s", symbol, e)
+            return ""
+        if not f:
+            return ""
+        _fd, _fs, _fp = f
+        line = f"its own exit: {_fd:.0f} of {_fs:.0f} filled"
+        if _fp is not None:
+            line += f" @ {_fp}"
+        if m:
+            _md, _ms, _ = m
+            line += f" · the master's: {_md:.0f} of {_ms:.0f}"
+            if _fd == 0 and _md > 0:
+                line += " — the copy is queued behind his at the same price"
+        return line
+
     async def _master_recent_fill_ts(self, master_row: dict) -> dict:
         """Map {symbol: epoch seconds of the master's MOST RECENT fill}. Used to
         gate reconcile-recovery opens on freshness: after downtime the master
@@ -3522,6 +3593,8 @@ class CopyEngine:
                         asyncio.create_task(tg.notify_holding(
                             _name, _sym, _held, _target,
                             master=_msz, seconds=_age,
+                            detail=await self._hold_reason(
+                                master_row, _fol_by_id.get(_fid), _sym),
                         ))
                     else:
                         asyncio.create_task(tg.notify_mismatch(
@@ -3550,8 +3623,17 @@ class CopyEngine:
             # same discrepancy speaks instead of being swallowed for a week.
             _nm = self._recon_alert_names.pop(_sk, None)
             if _nm:
-                asyncio.create_task(tg.notify_mismatch_cleared(
-                    _nm, _sk[3], _MISMATCH_KIND.get(_sk[1], _sk[1])))
+                if _sk[1] == "hold":
+                    # A HOLD HAS ITS OWN THROTTLE and used to have no release at
+                    # all, which is why it re-sent every 30 minutes for as long
+                    # as the hold lasted instead of once per episode. Clearing
+                    # it here makes it behave like every other alert: one
+                    # message now, and a fresh one if this leg is ever held
+                    # again.
+                    asyncio.create_task(tg.clear_alert(f"holding:{_nm}:{_sk[3]}"))
+                else:
+                    asyncio.create_task(tg.notify_mismatch_cleared(
+                        _nm, _sk[3], _MISMATCH_KIND.get(_sk[1], _sk[1])))
 
         # This master's bucket only — never the whole map.
         self._recon_open_prev[_mkey] = current_open
