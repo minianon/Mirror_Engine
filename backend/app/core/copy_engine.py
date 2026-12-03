@@ -398,6 +398,51 @@ class CopyEngine:
             except Exception:
                 logger.warning(f"Could not record skipped copy for {follower.get('name')}: {e}")
 
+    def _mark_recovered_in_ledger(self, account_id, symbol: str, qty: int, note: str) -> None:
+        """Best-effort: the live copy of this leg was recorded 'failed', but the
+        position reconciler has now opened it, so the follower IS matched to the
+        master. Flip the most recent failed copy for this account+symbol to
+        'filled' with a note, so the trade history and the dashboard stop
+        counting a leg that WAS recovered as an outright failure.
+
+        Without this the live copy's failed row stays 'failed' forever even though
+        the reconciler fixed the position seconds later — the one case where the
+        book is correct but the record says it isn't (2026-12-03: three ITM shorts
+        showed 'failed' on the dashboard while the followers held them in full).
+
+        Reporting only. Wrapped so a ledger hiccup can NEVER disturb the recovery
+        that just succeeded on the exchange."""
+        try:
+            # symbol lives on trades, not trade_copies, so find this symbol's
+            # recent trades first, then the follower's failed copy of one of them.
+            from datetime import timezone
+            since = datetime.fromtimestamp(time.time() - 6 * 3600, tz=timezone.utc).isoformat()
+            trades = (self.db.table("trades").select("id")
+                      .eq("symbol", symbol).gte("created_at", since)
+                      .order("created_at", desc=True).limit(20).execute().data) or []
+            tids = [t["id"] for t in trades]
+            if not tids:
+                return
+            copies = (self.db.table("trade_copies").select("id")
+                      .eq("account_id", account_id).eq("status", "failed")
+                      .in_("trade_id", tids)
+                      .order("created_at", desc=True).limit(1).execute().data) or []
+            if not copies:
+                return  # nothing recorded as failed to correct (e.g. a WS-dropped
+                        # entry that never produced a copy row) — leave it
+            cid = copies[0]["id"]
+            self.db.table("trade_copies").update({
+                "status": "filled",
+                "quantity": int(qty),
+                "failure_reason": f"recovered by reconciler — {note}",
+            }).eq("id", cid).execute()
+            logger.info(
+                f"ledger: marked failed copy {cid} ({symbol}) as recovered "
+                f"({int(qty)} lots) — reconciler opened the leg"
+            )
+        except Exception as e:
+            logger.warning(f"ledger: could not mark {symbol} recovered for {account_id}: {e}")
+
     def _claim_master_fill(self, master_trade_id, filled_so_far: float, trade_data: dict):
         """Record a master market fill, or claim the part of it not yet copied.
 
@@ -3311,6 +3356,12 @@ class CopyEngine:
                             order_type="market_order", reduce_only=False,
                         )
                     logger.info(f"reconcile: opened {fol.get('name')} {sym} {side} {int(open_qty)} (master {msz:+.0f}) — recovered missing leg")
+                    # The live copy's row for this leg is 'failed'; the position is
+                    # now correct, so stop the dashboard reporting it as a failure.
+                    self._mark_recovered_in_ledger(
+                        fid, sym, int(open_qty),
+                        f"live copy was rejected; reconciler opened {side} "
+                        f"{int(open_qty)} to match master {int(msz)}")
                     asyncio.create_task(tg.notify_correction(
                         fol.get("name"), sym, "OPENED", int(open_qty),
                         held=0, target=int(target), master=int(msz),
