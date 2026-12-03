@@ -324,7 +324,32 @@ class DeltaClient:
                 )
                 continue
             break
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            # raise_for_status() drops the response body, but Delta puts the REAL
+            # reason there (error.code, e.g. insufficient_margin / order rejected),
+            # and without it the engine can only guess "no liquidity". Pull the
+            # code out and fold it into the message, while KEEPING e.response so
+            # callers that read e.response.text still work.
+            detail = ""
+            try:
+                err = (resp.json() or {}).get("error") or {}
+                if isinstance(err, dict):
+                    detail = str(err.get("code") or "").strip()
+                    ctx = err.get("context")
+                    if ctx:
+                        detail = f"{detail} ({ctx})" if detail else str(ctx)
+                elif err:
+                    detail = str(err)
+            except Exception:
+                detail = ""
+            if not detail:
+                detail = (resp.text or "")[:200]
+            raise httpx.HTTPStatusError(
+                f"{e.response.status_code} {detail}".strip(),
+                request=e.request, response=e.response,
+            ) from None
         return resp.json()
 
     async def cancel_order(self, order_id: str, product_id: Optional[int] = None) -> dict:

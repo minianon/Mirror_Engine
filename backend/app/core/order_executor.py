@@ -412,9 +412,19 @@ class OrderExecutor:
                     f"reporting an unfilled close ({_e}) — reporting it"
                 )
 
-        # Genuinely nothing on the book for this symbol right now.
-        reason = (f"Not filled: no liquidity for {order_size} lots on {symbol} "
-                  f"(FOK + market both empty) — {'close' if is_exit else 'entry'} skipped")
+        # Nothing filled — but SAY WHY. If the exchange actively rejected the
+        # order (a 4xx, now carrying Delta's error.code — see place_order), that
+        # is NOT a liquidity problem and calling it one hid real causes like
+        # insufficient_margin for a full minute at a time (2026-12-03, the large
+        # ITM shorts on C-BTC-56800/57000). Only an empty book with no exchange
+        # error left to report is genuine "no liquidity".
+        verb = "close" if is_exit else "entry"
+        if last_error:
+            reason = (f"Not filled: {order_size} lots on {symbol} rejected by the "
+                      f"exchange — {last_error} — {verb} skipped")
+        else:
+            reason = (f"Not filled: no liquidity for {order_size} lots on {symbol} "
+                      f"(FOK + market both empty) — {verb} skipped")
         logger.error(f"Copy {'close' if is_exit else 'entry'} not filled for {account_name} on {symbol}: {reason}")
         db.table("trade_copies").update({
             "status": "failed", "failure_reason": reason, "retry_count": MAX_FILL_RETRIES,
